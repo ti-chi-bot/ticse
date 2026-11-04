@@ -5,6 +5,7 @@
 //! The loop runs on a dedicated thread of the TiBR worker process when
 //! `[dfs-gc] enabled` is set. Every other worker deployment leaves it disabled.
 
+mod metrics;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -18,18 +19,21 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use chrono::{DateTime, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
 use kvengine::dfs::{DFSConfig, Dfs, FileType, try_parse_sst_file_id};
 use kvproto::metapb::Store;
-use native_br::gc::RetainedRootCollector;
+use native_br::gc::{RetainedRootCollector, find_lightweight_backup};
 use pd_client::{PdClient, util::get_all_stores_except_tiflash_async};
 use security::SecurityManager;
 use slog_global::{error, info, warn};
 use tikv_util::{config::ReadableDuration, sys::thread::StdThreadBuildWrapper};
 
-use self::state::{Object, Scope, State};
+use self::{
+    metrics::*,
+    state::{Object, Scope, State},
+};
 use crate::worker_limiter::WorkerLifecycle;
 
 /// Subdirectory of the worker `data-dir` holding the lock and candidate state.
@@ -192,30 +196,122 @@ impl Worker {
                 return;
             }
         };
+        DFS_GC_ENABLED
+            .with_label_values(&[if self.config.delete { "true" } else { "false" }])
+            .set(1);
         while lifecycle.is_accepting() {
             let timeout = self.config.round_timeout.0;
             // A timed-out round is dropped before it saves history or, after
             // saving, part way through deletion; both are safe to retry.
-            match runtime.block_on(tokio::time::timeout(timeout, self.round())) {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => error!("DFS GC round failed"; "error" => ?err),
-                Err(_) => error!("DFS GC round timed out"; "timeout" => ?timeout),
-            }
+            let result = match runtime.block_on(tokio::time::timeout(timeout, self.round())) {
+                Ok(Ok(summary)) => {
+                    summary.publish();
+                    if summary.delete_errors == 0 {
+                        DFS_GC_LAST_SUCCESS_TIMESTAMP.set(Utc::now().timestamp());
+                        "success"
+                    } else {
+                        error!("DFS GC deletes failed; candidates retained for the next round";
+                            "failed" => summary.delete_errors);
+                        "delete_failed"
+                    }
+                }
+                Ok(Err((stage, err))) => {
+                    error!("DFS GC round failed"; "stage" => stage.as_str(), "error" => ?err);
+                    stage.as_str()
+                }
+                Err(_) => {
+                    error!("DFS GC round timed out"; "timeout" => ?timeout);
+                    "timeout"
+                }
+            };
+            DFS_GC_ROUND_COUNTER.with_label_values(&[result]).inc();
             if lifecycle.wait_closed_timeout(self.config.round_interval.0) {
                 break;
             }
         }
     }
 
-    async fn round(&mut self) -> Result<()> {
+    /// Runs one round. A failure names the first failed step; candidate
+    /// history advances only after every root source and the complete
+    /// inventory succeeded.
+    async fn round(&mut self) -> std::result::Result<RoundSummary, (Stage, anyhow::Error)> {
         let started = Utc::now();
+        self.check_due(started).map_err(|e| (Stage::NotDue, e))?;
+        let round_id = uuid::Uuid::new_v4().to_string();
+        let mut summary = RoundSummary::default();
+        let mut phase = Instant::now();
+
+        let (live, topology) = self
+            .collect_live_roots()
+            .await
+            .map_err(|e| (Stage::StoreRoots, e))?;
+        summary.stores = topology.len();
+        summary.store_file_ids = live.len();
+        observe_phase("store_roots", &mut phase);
+
+        let lightweight = find_lightweight_backup(self.dfs.as_ref())
+            .await
+            .map_err(|e| (Stage::BackupRoots, e.into()))?;
+        if let Some(key) = lightweight {
+            return Err((
+                Stage::LightweightBackup,
+                anyhow!("retained lightweight backup {key} requires WAL-based root collection"),
+            ));
+        }
+        let durable = self
+            .backups
+            .collect(
+                self.dfs.as_ref(),
+                self.state.scope.cluster_id,
+                NonZeroUsize::new(self.config.concurrency).unwrap(),
+            )
+            .await
+            .map_err(|e| (Stage::BackupRoots, e.into()))?;
+        summary.backup_manifests = self.backups.manifest_count();
+        summary.backup_sst_roots = durable.len();
+        let durable_keys: HashSet<&str> = durable
+            .iter()
+            .filter(|root| root.bucket == self.state.scope.bucket)
+            .map(|root| root.key.as_str())
+            .collect();
+        observe_phase("backup_roots", &mut phase);
+
+        let absent = self
+            .list_inventory(started, &live, &durable_keys, &mut summary)
+            .await
+            .map_err(|e| (Stage::Listing, e))?;
+        observe_phase("listing", &mut phase);
+
+        self.check_topology(&topology)
+            .await
+            .map_err(|e| (Stage::TopologyChanged, e))?;
+        let ready = self
+            .commit_history(round_id.clone(), started, absent)
+            .map_err(|e| (Stage::Persist, e))?;
+        summary.record_candidates(&self.state, &ready, started);
+        observe_phase("persist", &mut phase);
+
+        if self.config.delete {
+            self.delete(&ready, &mut summary).await;
+            observe_phase("delete", &mut phase);
+        }
+        info!("DFS GC round complete"; "round_id" => round_id, "summary" => ?summary,
+            "shadow" => !self.config.delete);
+        Ok(summary)
+    }
+
+    fn check_due(&self, now: DateTime<Utc>) -> Result<()> {
         if let Some(last) = self.state.last_completed_at {
             ensure!(
-                started - last >= chrono::Duration::from_std(self.config.round_interval.0)?,
+                now - last >= chrono::Duration::from_std(self.config.round_interval.0)?,
                 "next GC round is not due yet"
             );
         }
-        let round_id = uuid::Uuid::new_v4().to_string();
+        Ok(())
+    }
+
+    /// Returns every Store's file IDs and the PD topology they came from.
+    async fn collect_live_roots(&self) -> Result<(HashSet<u64>, Vec<(u64, String, i32)>)> {
         let stores = get_all_stores_except_tiflash_async(self.pd.as_ref(), true).await?;
         ensure!(
             !stores.is_empty(),
@@ -236,23 +332,20 @@ impl Worker {
             collected_at.elapsed() < Duration::from_secs(30),
             "store root collection exceeded 30 seconds"
         );
-        let live: HashSet<u64> = roots.into_iter().flatten().collect();
-        let durable = self
-            .backups
-            .collect(
-                self.dfs.as_ref(),
-                self.state.scope.cluster_id,
-                NonZeroUsize::new(self.config.concurrency).unwrap(),
-            )
-            .await?;
-        let durable_keys: HashSet<&str> = durable
-            .iter()
-            .filter(|root| root.bucket == self.state.scope.bucket)
-            .map(|root| root.key.as_str())
-            .collect();
+        Ok((roots.into_iter().flatten().collect(), topology))
+    }
+
+    /// Lists the whole namespace, classifies every canonical SST, and returns
+    /// the old enough unreferenced ones.
+    async fn list_inventory(
+        &self,
+        started: DateTime<Utc>,
+        live: &HashSet<u64>,
+        durable_keys: &HashSet<&str>,
+        summary: &mut RoundSummary,
+    ) -> Result<BTreeMap<String, Object>> {
         let old_before = started - chrono::Duration::from_std(self.config.min_object_age.0)?;
         let mut absent = BTreeMap::new();
-        let mut scanned = 0u64;
         let mut cursor = String::new();
         loop {
             let (objects, truncated, next) = self.dfs.list(&cursor, None, None).await?;
@@ -261,22 +354,28 @@ impl Worker {
                 "truncated DFS listing has no continuation"
             );
             for listed in objects {
-                scanned += 1;
+                summary.scanned += 1;
                 let Some((id, FileType::Sst)) = try_parse_sst_file_id(&listed.key) else {
                     continue;
                 };
                 // A filename match is insufficient: never sweep packed/task copies or
                 // another namespace with the same numeric ID.
-                if listed.key != self.dfs.file_key(id, FileType::Sst)
-                    || live.contains(&id)
-                    || durable_keys.contains(listed.key.as_str())
-                {
+                if listed.key != self.dfs.file_key(id, FileType::Sst) {
+                    continue;
+                }
+                if live.contains(&id) {
+                    summary.store_ref.add(listed.size);
+                    continue;
+                }
+                if durable_keys.contains(listed.key.as_str()) {
+                    summary.backup_only_ref.add(listed.size);
                     continue;
                 }
                 let modified: DateTime<Utc> = DateTime::parse_from_rfc3339(&listed.last_modified)
                     .with_context(|| format!("invalid modification time for {}", listed.key))?
                     .into();
                 if modified > old_before {
+                    summary.too_young.add(listed.size);
                     continue;
                 }
                 ensure!(
@@ -302,13 +401,28 @@ impl Worker {
                 None => break,
             }
         }
+        Ok(absent)
+    }
+
+    async fn check_topology(&self, topology: &[(u64, String, i32)]) -> Result<()> {
         let current = get_all_stores_except_tiflash_async(self.pd.as_ref(), true).await?;
         ensure!(
             topology == store_topology(&current),
             "PD store membership changed during GC round"
         );
+        Ok(())
+    }
+
+    /// Persists the completed round's history before any delete and returns
+    /// the candidates eligible for deletion.
+    fn commit_history(
+        &mut self,
+        round_id: String,
+        started: DateTime<Utc>,
+        absent: BTreeMap<String, Object>,
+    ) -> Result<Vec<String>> {
         let (next, ready) = self.state.complete_round(
-            round_id.clone(),
+            round_id,
             started,
             absent,
             chrono::Duration::from_std(self.config.round_interval.0)?,
@@ -316,39 +430,175 @@ impl Worker {
         )?;
         next.save(&self.state_path)?;
         self.state = next;
-        let mut deleted = 0usize;
-        let mut failed = 0usize;
-        if self.config.delete {
-            let dfs = &self.dfs;
-            let candidates = &self.state.candidates;
-            let mut requests = stream::iter(ready.iter())
-                .map(|key| async move {
-                    let result = dfs
-                        .delete_object_if_match(key.clone(), candidates[key].object.etag.clone())
-                        .await;
-                    (key, result)
-                })
-                .buffer_unordered(self.config.concurrency);
-            while let Some((key, result)) = requests.next().await {
-                match result {
-                    Ok(true) => deleted += 1,
-                    Ok(false) => warn!("DFS GC object changed; retained"; "key" => key),
-                    Err(err) => {
-                        failed += 1;
-                        error!("DFS GC delete failed"; "key" => key, "error" => %err);
-                    }
+        Ok(ready)
+    }
+
+    /// Conditionally deletes eligible candidates. Failed deletes remain
+    /// candidates for a later round.
+    async fn delete(&self, ready: &[String], summary: &mut RoundSummary) {
+        let dfs = &self.dfs;
+        let candidates = &self.state.candidates;
+        let mut requests = stream::iter(ready)
+            .map(|key| async move {
+                let object = &candidates[key].object;
+                let result = dfs
+                    .delete_object_if_match(key.clone(), object.etag.clone())
+                    .await;
+                (key, object.size, result)
+            })
+            .buffer_unordered(self.config.concurrency);
+        while let Some((key, size, result)) = requests.next().await {
+            match result {
+                Ok(true) => {
+                    summary.deleted.add(size);
+                    DFS_GC_DELETED_OBJECTS.inc();
+                    DFS_GC_DELETED_BYTES.inc_by(size);
+                }
+                Ok(false) => {
+                    summary.precondition_failures += 1;
+                    DFS_GC_DELETE_FAILURES
+                        .with_label_values(&["precondition"])
+                        .inc();
+                    warn!("DFS GC object changed; retained"; "key" => key);
+                }
+                Err(err) => {
+                    summary.delete_errors += 1;
+                    DFS_GC_DELETE_FAILURES.with_label_values(&["error"]).inc();
+                    error!("DFS GC delete failed"; "key" => key, "error" => %err);
                 }
             }
         }
-        info!("DFS GC round complete"; "round_id" => round_id, "objects_scanned" => scanned,
-            "live_file_ids" => live.len(), "backup_roots" => durable.len(),
-            "candidates" => self.state.candidates.len(), "eligible" => ready.len(),
-            "deleted" => deleted, "failed" => failed, "shadow" => !self.config.delete);
-        ensure!(
-            failed == 0,
-            "{failed} conditional deletes failed; candidates retained for the next round"
-        );
-        Ok(())
+    }
+}
+
+/// The first failed step of a round, used as its result label.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Stage {
+    NotDue,
+    StoreRoots,
+    LightweightBackup,
+    BackupRoots,
+    Listing,
+    TopologyChanged,
+    Persist,
+}
+
+impl Stage {
+    fn as_str(self) -> &'static str {
+        match self {
+            Stage::NotDue => "not_due",
+            Stage::StoreRoots => "store_roots",
+            Stage::LightweightBackup => "lightweight_backup",
+            Stage::BackupRoots => "backup_roots",
+            Stage::Listing => "listing",
+            Stage::TopologyChanged => "topology_changed",
+            Stage::Persist => "persist",
+        }
+    }
+}
+
+fn observe_phase(phase: &str, started: &mut Instant) {
+    DFS_GC_ROUND_DURATION
+        .with_label_values(&[phase])
+        .observe(started.elapsed().as_secs_f64());
+    *started = Instant::now();
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Usage {
+    objects: u64,
+    bytes: u64,
+}
+
+impl Usage {
+    fn add(&mut self, bytes: u64) {
+        self.objects += 1;
+        self.bytes += bytes;
+    }
+}
+
+/// Upper bounds of the unreferenced-age buckets, in hours.
+const UNREFERENCED_AGE_BUCKETS: [(&str, i64); 4] = [
+    ("lt_1d", 24),
+    ("1d_3d", 72),
+    ("3d_7d", 168),
+    ("gt_7d", i64::MAX),
+];
+
+/// What one completed round observed; the source of the per-round gauges.
+#[derive(Debug, Default)]
+struct RoundSummary {
+    stores: usize,
+    store_file_ids: usize,
+    backup_manifests: usize,
+    backup_sst_roots: usize,
+    scanned: u64,
+    /// Referenced by a Store root, whether or not a backup also references it.
+    store_ref: Usage,
+    /// Referenced only by retained backups.
+    backup_only_ref: Usage,
+    /// Unreferenced but younger than `min-object-age`.
+    too_young: Usage,
+    /// Unreferenced and still within the grace period.
+    candidate: Usage,
+    /// Unreferenced for the whole grace period.
+    eligible: Usage,
+    unreferenced_bytes: [u64; UNREFERENCED_AGE_BUCKETS.len()],
+    oldest_candidate_age_secs: i64,
+    deleted: Usage,
+    precondition_failures: u64,
+    delete_errors: u64,
+}
+
+impl RoundSummary {
+    fn record_candidates(&mut self, state: &State, ready: &[String], now: DateTime<Utc>) {
+        let ready: HashSet<&str> = ready.iter().map(String::as_str).collect();
+        for (key, candidate) in &state.candidates {
+            let size = candidate.object.size;
+            if ready.contains(key.as_str()) {
+                self.eligible.add(size);
+            } else {
+                self.candidate.add(size);
+            }
+            let age = now - candidate.first_zero_ref;
+            let bucket = UNREFERENCED_AGE_BUCKETS
+                .iter()
+                .position(|(_, hours)| age.num_hours() < *hours)
+                .unwrap();
+            self.unreferenced_bytes[bucket] += size;
+            self.oldest_candidate_age_secs = self.oldest_candidate_age_secs.max(age.num_seconds());
+        }
+    }
+
+    fn publish(&self) {
+        for (state, usage) in [
+            ("store_ref", self.store_ref),
+            ("backup_only_ref", self.backup_only_ref),
+            ("too_young", self.too_young),
+            ("candidate", self.candidate),
+            ("eligible", self.eligible),
+        ] {
+            DFS_GC_OBJECTS
+                .with_label_values(&[state])
+                .set(usage.objects as i64);
+            DFS_GC_BYTES
+                .with_label_values(&[state])
+                .set(usage.bytes as i64);
+        }
+        for (source, count) in [
+            ("store_file_ids", self.store_file_ids),
+            ("backup_manifests", self.backup_manifests),
+            ("backup_sst_roots", self.backup_sst_roots),
+        ] {
+            DFS_GC_ROOTS.with_label_values(&[source]).set(count as i64);
+        }
+        DFS_GC_STORES.set(self.stores as i64);
+        for ((age, _), bytes) in UNREFERENCED_AGE_BUCKETS.iter().zip(self.unreferenced_bytes) {
+            DFS_GC_UNREFERENCED_BYTES
+                .with_label_values(&[age])
+                .set(bytes as i64);
+        }
+        DFS_GC_OLDEST_CANDIDATE_AGE.set(self.oldest_candidate_age_secs);
     }
 }
 

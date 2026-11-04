@@ -222,12 +222,33 @@ fn worker(dfs: Arc<TestDfs>, store: Store, change_topology: bool) -> (Worker, te
 
 #[tokio::test]
 async fn test_incomplete_round_never_deletes_or_changes_persisted_history() {
-    for (status, complete, fail_second_page, fail_backup_listing, change_topology) in [
-        (StatusCode::SERVICE_UNAVAILABLE, true, false, false, false),
-        (StatusCode::OK, false, false, false, false),
-        (StatusCode::OK, true, true, false, false),
-        (StatusCode::OK, true, false, true, false),
-        (StatusCode::OK, true, false, false, true),
+    for (status, complete, fail_second_page, fail_backup_listing, change_topology, stage) in [
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            true,
+            false,
+            false,
+            false,
+            Stage::StoreRoots,
+        ),
+        (
+            StatusCode::OK,
+            false,
+            false,
+            false,
+            false,
+            Stage::StoreRoots,
+        ),
+        (StatusCode::OK, true, true, false, false, Stage::Listing),
+        (StatusCode::OK, true, false, true, false, Stage::BackupRoots),
+        (
+            StatusCode::OK,
+            true,
+            false,
+            false,
+            true,
+            Stage::TopologyChanged,
+        ),
     ] {
         let (store, _server) = root_server(status, complete, &[]).await;
         let dfs = Arc::new(TestDfs {
@@ -239,7 +260,7 @@ async fn test_incomplete_round_never_deletes_or_changes_persisted_history() {
         let (mut worker, _dir) = worker(dfs.clone(), store, change_topology);
         let before = std::fs::read(&worker.state_path).unwrap();
         let memory_before = serde_json::to_value(&worker.state).unwrap();
-        worker.round().await.unwrap_err();
+        assert_eq!(worker.round().await.unwrap_err().0, stage);
         assert!(dfs.deletes.lock().unwrap().is_empty());
         assert_eq!(std::fs::read(&worker.state_path).unwrap(), before);
         assert_eq!(serde_json::to_value(&worker.state).unwrap(), memory_before);
@@ -345,4 +366,44 @@ async fn test_open_fails_without_starting_when_another_process_holds_the_lock() 
     );
     assert!(opened.is_err());
     assert!(!dir.path().join("candidates.json").exists());
+}
+
+#[tokio::test]
+async fn test_round_summary_classifies_every_canonical_sst() {
+    let (store, _server) = root_server(StatusCode::OK, true, &[12]).await;
+    let dfs = Arc::new(TestDfs::default());
+    let eligible = object(&dfs, 11);
+    let live = object(&dfs, 12);
+    // Present before the first round, so its grace already elapsed.
+    *dfs.objects.lock().unwrap() = vec![eligible.clone(), live.clone()];
+    let (mut worker, _dir) = worker(dfs.clone(), store, false);
+    // Observed for the first time in this round.
+    let mut candidate = object(&dfs, 13);
+    candidate.size = 70;
+    let mut young = object(&dfs, 14);
+    young.last_modified = Utc::now().to_rfc3339();
+    young.size = 30;
+    dfs.objects
+        .lock()
+        .unwrap()
+        .extend([candidate.clone(), young.clone()]);
+
+    let summary = worker.round().await.unwrap();
+
+    assert_eq!(summary.stores, 1);
+    assert_eq!(summary.store_file_ids, 1);
+    assert_eq!(summary.scanned, 4);
+    let usage = |bytes| Usage { objects: 1, bytes };
+    assert_eq!(summary.store_ref, usage(50));
+    assert_eq!(summary.backup_only_ref, Usage::default());
+    assert_eq!(summary.too_young, usage(30));
+    assert_eq!(summary.candidate, usage(70));
+    assert_eq!(summary.eligible, usage(50));
+    assert_eq!(summary.unreferenced_bytes, [70, 0, 50, 0]);
+    assert!(summary.oldest_candidate_age_secs >= 4 * 24 * 3600);
+    assert_eq!(summary.deleted, usage(50));
+    assert_eq!(
+        *dfs.deletes.lock().unwrap(),
+        vec![(eligible.key, eligible.etag)]
+    );
 }

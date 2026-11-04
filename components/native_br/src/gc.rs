@@ -72,7 +72,11 @@ impl RetainedRootCollector {
                 "backup root collection needs a bucket and cluster ID",
             ));
         }
-        reject_lightweight_backups(dfs).await?;
+        if let Some(key) = find_lightweight_backup(dfs).await? {
+            return Err(invalid(format!(
+                "retained lightweight backup {key} requires WAL-based root collection"
+            )));
+        }
         // TODO: After raft-group backup lands, also retain every
         // `raft_group_backup/*.meta` manifest through
         // `native_br::raft_group_backup::collect_backup_references`. This
@@ -129,6 +133,11 @@ impl RetainedRootCollector {
         self.manifests = manifests;
         Ok(roots)
     }
+
+    /// Number of manifests read by the last successful collection.
+    pub fn manifest_count(&self) -> usize {
+        self.manifests.len()
+    }
 }
 
 fn invalid(message: impl Into<String>) -> Error {
@@ -142,20 +151,22 @@ fn check_page_progress(previous: &str, has_more: bool, next: Option<&str>) -> Re
     Ok(())
 }
 
-async fn reject_lightweight_backups(dfs: &dyn Dfs) -> Result<()> {
+/// Returns the key of a retained lightweight backup manifest, if any. Such a
+/// manifest blocks DFS GC: its SST roots require WAL replay.
+pub async fn find_lightweight_backup(dfs: &dyn Dfs) -> Result<Option<String>> {
     let mut start_after = String::new();
     loop {
         let (objects, has_more, next) = dfs
             .list(&start_after, Some("backup/"), Some(LIST_PAGE_SIZE))
             .await?;
-        if let Some(object) = objects.iter().find(|object| object.key.ends_with(".meta")) {
-            return Err(invalid(format!(
-                "retained lightweight backup {} requires WAL-based root collection",
-                object.key
-            )));
+        if let Some(object) = objects
+            .into_iter()
+            .find(|object| object.key.ends_with(".meta"))
+        {
+            return Ok(Some(object.key));
         }
         check_page_progress(&start_after, has_more, next.as_deref())?;
-        let Some(next) = next else { return Ok(()) };
+        let Some(next) = next else { return Ok(None) };
         start_after = next;
     }
 }

@@ -60,6 +60,29 @@ DFS credentials and TLS come from the same environment overrides as the worker.
 The bucket and cluster prefix must be explicit. Do not share a prefix among
 independent clusters. With `delete = false` the process only records candidates.
 
+## Monitoring
+
+The `Cloud Worker - DFS GC` dashboard row plots the `tikv_worker_dfs_gc_*`
+metrics. Gauges describe the last completed round; counters accumulate.
+
+- `round_total{result}`: `success`, `delete_failed`, `timeout`, or the first
+  failed step (`not_due`, `store_roots`, `lightweight_backup`, `backup_roots`,
+  `listing`, `topology_changed`, `persist`). `last_success_timestamp_seconds`
+  and `round_duration_seconds{phase}` show progress and slow phases.
+- `objects{state}` and `bytes{state}` split canonical SSTs into `store_ref`
+  (used by a Store, possibly also by a backup), `backup_only_ref` (pinned only
+  by retained backups), and the unreferenced `too_young`, `candidate`, and
+  `eligible`. The five states add up to every canonical SST.
+- `unreferenced_bytes{age}` and `oldest_candidate_age_seconds` show the backlog
+  by time since an object first lost all roots; with `delete = false` this is
+  the reclaimable amount.
+- `deleted_objects_total`, `deleted_bytes_total`, and
+  `delete_failures_total{reason}` (`precondition` or `error`) report deletion.
+- `roots{source}`, `stores`, and `enabled{delete}` describe the root inventory
+  and whether deletion is on.
+
+Per-object details stay in `candidates.json`; metrics carry no per-file labels.
+
 ## Grace period and ownership
 
 DFS GC deliberately does not discover Cop, remote compaction, or background
@@ -103,7 +126,7 @@ The entire candidate file is atomically persisted and synchronized before any
 delete request. A crash or termination after this point still requires fresh
 roots and another complete round before retrying deletion. Delete failures
 remain candidates; HTTP precondition failures retain the changed object. Each
-round logs scanned, referenced, candidate, eligible, deleted and failed counts.
+round logs its summary and updates the metrics above.
 Candidate identities and first-observed times are available in
 `<data-dir>/dfs_gc/candidates.json`.
 
