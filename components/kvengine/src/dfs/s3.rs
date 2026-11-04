@@ -770,11 +770,35 @@ impl S3FsCore {
             let err = match self.dispatch(req, ListObjectsV2Error::from_response).await {
                 Ok(mut response) => match self.read_body(&mut response, false).await {
                     Ok(body) => {
-                        let body_str = body.to_str().unwrap();
-                        let list: ListObjects = quick_xml::de::from_str(body_str).unwrap();
-                        let next_start_after = list.is_truncated.then(|| {
-                            list.contents.last().unwrap().key.as_str()[prefix.len()..].to_string()
-                        });
+                        let body_str = body.to_str().map_err(|err| {
+                            Error::Other(format!("invalid S3 listing UTF-8: {err}"))
+                        })?;
+                        let list: ListObjects =
+                            quick_xml::de::from_str(body_str).map_err(|err| {
+                                Error::Other(format!("invalid S3 listing XML: {err}"))
+                            })?;
+                        let mut previous = start_after.as_str();
+                        for object in &list.contents {
+                            if object.key.is_empty() || !object.key.starts_with(&prefix) {
+                                return Err(Error::Other(
+                                    "S3 listing contains a missing or out-of-prefix key".into(),
+                                ));
+                            }
+                            if object.key.as_str() <= previous {
+                                return Err(Error::Other(
+                                    "S3 listing keys are not strictly increasing".into(),
+                                ));
+                            }
+                            previous = &object.key;
+                        }
+                        let next_start_after = if list.is_truncated {
+                            let last_key = list.contents.last().ok_or_else(|| {
+                                Error::Other("truncated S3 listing has no objects".into())
+                            })?;
+                            Some(last_key.key[prefix.len()..].to_owned())
+                        } else {
+                            None
+                        };
 
                         let duration = start_time.saturating_elapsed();
                         KVENGINE_DFS_LATENCY
@@ -794,9 +818,7 @@ impl S3FsCore {
                 },
                 Err(e) => e,
             };
-            if self.is_err_not_found(&err) {
-                return Ok((vec![], false, None));
-            } else if self.is_err_retryable(&err) && retry_cnt < self.opts.max_retry_count {
+            if self.is_err_retryable(&err) && retry_cnt < self.opts.max_retry_count {
                 KVENGINE_DFS_RETRY_COUNTER.list.unknown.inc();
                 retry_cnt += 1;
                 let retry_sleep = retry_sleep_duration(retry_cnt, self.opts.retry_sleep_interval.0);
@@ -1467,6 +1489,56 @@ impl S3FsCore {
                 }
             }
             return Err(err.into());
+        }
+    }
+
+    /// Deletes using AWS S3's atomic ETag precondition. Custom S3-compatible
+    /// endpoints are rejected because they may silently ignore `If-Match`.
+    pub async fn delete_object_if_match(&self, key: String, etag: String) -> dfs::Result<bool> {
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
+        if etag.trim().is_empty() || etag.trim() == "*" {
+            return Err(Error::Other(
+                "conditional delete requires a specific ETag".into(),
+            ));
+        }
+        http::HeaderValue::from_str(&etag)
+            .map_err(|err| Error::Other(format!("invalid conditional-delete ETag: {err}")))?;
+        let hostname = self.hostname.to_ascii_lowercase();
+        if !hostname.ends_with(".amazonaws.com") && !hostname.ends_with(".amazonaws.com.cn") {
+            return Err(Error::Other(
+                "conditional delete is only supported for AWS S3 endpoints".into(),
+            ));
+        }
+
+        // https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html
+        // Keep the same precondition on retries, including after an uncertain
+        // response, so a replacement object cannot be deleted by a retry.
+        let mut retry_count = 0;
+        loop {
+            let mut req = self.new_request("DELETE", &key);
+            req.add_header("If-Match", &etag);
+            match self.dispatch(req, DeleteObjectError::from_response).await {
+                Ok(_) => return Ok(true),
+                Err(RusotoError::Unknown(response))
+                    if response.status == StatusCode::PRECONDITION_FAILED =>
+                {
+                    return Ok(false);
+                }
+                Err(err) if self.is_err_not_found(&err) => return Ok(true),
+                Err(err)
+                    if self.is_err_retryable(&err) && retry_count < self.opts.max_retry_count =>
+                {
+                    retry_count += 1;
+                    tokio::time::sleep(retry_sleep_duration(
+                        retry_count,
+                        self.opts.retry_sleep_interval.0,
+                    ))
+                    .await;
+                }
+                Err(err) => return Err(err.into()),
+            }
         }
     }
 
@@ -2471,6 +2543,10 @@ impl Dfs for S3Fs {
         self.core.delete_object(key, file_name).await
     }
 
+    async fn delete_object_if_match(&self, key: String, etag: String) -> dfs::Result<bool> {
+        self.core.delete_object_if_match(key, etag).await
+    }
+
     async fn object_size(&self, key: String, file_name: String) -> crate::dfs::Result<u64> {
         self.core.object_size(key, file_name).await
     }
@@ -2679,11 +2755,14 @@ struct DeleteErrorBody {
 }
 
 #[derive(Default, Debug, Serialize, Deserialize)]
-#[serde(default)]
 #[serde(rename_all = "PascalCase")]
 pub struct ListObjects {
+    #[serde(default)]
     pub common_prefixes: Vec<CommonPrefix>,
+    #[serde(default)]
     pub contents: Vec<ListObjectContent>,
+    // A missing completion flag must not make an incomplete response look like
+    // a successful empty inventory to DFS garbage collection.
     pub is_truncated: bool,
 }
 
@@ -3064,6 +3143,157 @@ mod tests {
             sstable::new_filename,
         },
     };
+
+    #[test]
+    fn test_conditional_delete_sends_etag_and_preserves_precondition_failure() {
+        for (status, expected) in [
+            (204, Some(true)),
+            (404, Some(true)),
+            (412, Some(false)),
+            (403, None),
+        ] {
+            let requests = Arc::new(AtomicUsize::new(0));
+            let seen = requests.clone();
+            let dispatcher =
+                MockRequestDispatcher::with_status(status).with_request_checker(move |request| {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(request.method, "DELETE");
+                    assert_eq!(request.path, "/prefix/00/0000000000000001.sst");
+                    assert_eq!(
+                        request.headers.get("if-match").unwrap(),
+                        &vec![b"\"observed-etag\"".to_vec()]
+                    );
+                });
+            let core = S3FsCore::new_with_s3_client(
+                rusoto_core::Client::new_with(MockCredentialsProvider, dispatcher),
+                "https://s3.us-west-2.amazonaws.com".into(),
+                "us-west-2".into(),
+                "bucket".into(),
+                "prefix".into(),
+                ConnOptions::default(),
+                false,
+            );
+            let result = core
+                .runtime
+                .as_ref()
+                .unwrap()
+                .block_on(core.delete_object_if_match(
+                    "prefix/00/0000000000000001.sst".into(),
+                    "\"observed-etag\"".into(),
+                ));
+            match expected {
+                Some(expected) => assert_eq!(result.unwrap(), expected),
+                None => {
+                    result.unwrap_err();
+                }
+            }
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn test_conditional_delete_rejects_unsafe_requests_before_dispatch() {
+        for (read_only, endpoint, etag) in [
+            (true, "https://s3.us-west-2.amazonaws.com", "\"etag\""),
+            (false, "https://s3.us-west-2.amazonaws.com", ""),
+            (false, "https://s3.us-west-2.amazonaws.com", "*"),
+            (false, "https://s3.us-west-2.amazonaws.com", "etag\r\n"),
+            (false, "http://127.0.0.1:9000", "\"etag\""),
+            (false, "https://amazonaws.com.example.org", "\"etag\""),
+        ] {
+            let dispatcher = MockRequestDispatcher::with_status(204)
+                .with_request_checker(|_| panic!("unsafe conditional delete was dispatched"));
+            let core = S3FsCore::new_with_s3_client(
+                rusoto_core::Client::new_with(MockCredentialsProvider, dispatcher),
+                endpoint.into(),
+                "us-west-2".into(),
+                "bucket".into(),
+                "prefix".into(),
+                ConnOptions::default(),
+                read_only,
+            );
+            let result = core
+                .runtime
+                .as_ref()
+                .unwrap()
+                .block_on(core.delete_object_if_match("prefix/file".into(), etag.into()));
+            if read_only {
+                assert!(matches!(result, Err(Error::ReadOnly)));
+            } else {
+                result.unwrap_err();
+            }
+        }
+    }
+
+    #[test]
+    fn test_list_preserves_etag_and_rejects_invalid_response() {
+        let valid = "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>prefix/file</Key><ETag>&quot;observed-etag&quot;</ETag></Contents></ListBucketResult>";
+        for (body, valid_response) in [
+            (valid, true),
+            ("not xml", false),
+            ("<Error><Code>AccessDenied</Code></Error>", false),
+            ("<ListBucketResult/>", false),
+            (
+                "<ListBucketResult><Contents><Key>prefix/file</Key></Contents></ListBucketResult>",
+                false,
+            ),
+            (
+                "<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>",
+                false,
+            ),
+            (
+                "<ListBucketResult><IsTruncated>true</IsTruncated><Contents><Key>outside/file</Key></Contents></ListBucketResult>",
+                false,
+            ),
+            (
+                "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><ETag>x</ETag></Contents></ListBucketResult>",
+                false,
+            ),
+            (
+                "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>outside/file</Key></Contents></ListBucketResult>",
+                false,
+            ),
+            (
+                "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>prefix/file</Key></Contents><Contents><Key>prefix/file</Key></Contents></ListBucketResult>",
+                false,
+            ),
+            (
+                "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>prefix/b</Key></Contents><Contents><Key>prefix/a</Key></Contents></ListBucketResult>",
+                false,
+            ),
+        ] {
+            let dispatcher = MockRequestDispatcher::with_status(200).with_body(body);
+            let dfs = S3Fs::new_for_test(
+                rusoto_core::Client::new_with(MockCredentialsProvider, dispatcher),
+                "bucket".into(),
+                "prefix".into(),
+            );
+            let result = dfs.get_runtime().block_on(dfs.list("", None, None));
+            if valid_response {
+                let (objects, truncated, next) = result.unwrap();
+                assert_eq!(objects[0].etag, "\"observed-etag\"");
+                assert!(!truncated);
+                assert!(next.is_none());
+            } else {
+                result.unwrap_err();
+            }
+        }
+    }
+
+    #[test]
+    fn test_list_not_found_is_not_an_empty_inventory() {
+        let dispatcher = MockRequestDispatcher::with_status(404);
+        let dfs = S3Fs::new_for_test(
+            rusoto_core::Client::new_with(MockCredentialsProvider, dispatcher),
+            "bucket".into(),
+            "prefix".into(),
+        );
+        // Missing prefixes succeed with an empty HTTP 200 listing. A 404 must
+        // not hide retained backup roots from DFS garbage collection.
+        dfs.get_runtime()
+            .block_on(dfs.list("", Some("packed_backup/"), None))
+            .unwrap_err();
+    }
 
     #[test]
     fn test_s3_runtime_workers_scale_with_available_cpu_cores() {

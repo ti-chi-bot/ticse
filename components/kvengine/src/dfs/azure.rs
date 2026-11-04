@@ -865,6 +865,11 @@ impl Dfs for AzureFs {
                     key: blob
                         .name
                         .ok_or_else(|| Error::Other("Azure list missing blob name".into()))?,
+                    // Azure may omit the ETag. DFS GC rejects candidates without one.
+                    etag: properties
+                        .etag
+                        .map(|etag| etag.to_string())
+                        .unwrap_or_default(),
                     last_modified: azure_core::time::to_rfc3339(
                         &properties.last_modified.ok_or_else(|| {
                             Error::Other("Azure list missing last modified".into())

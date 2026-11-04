@@ -1331,6 +1331,12 @@ GC worker behavior.
   also expires them before fallible scans. Full GC must collect live references
   before draining retirements to cover concurrent shard removal.
 
+DFS GC roots.
+- [`collect_dfs_gc_file_ids`](src/store/worker/dfs_gc.rs) backs
+  `/kvengine/files` for the cluster DFS GC: current, pending-apply, and
+  persisted-metadata files, plus the blacklist. Any incomplete scan fails the
+  request instead of returning partial roots.
+
 IA GC behavior.
 - When IA is enabled, `IaGcRunner` removes expired IA metadata.
 - GC configuration may be adjusted in test builds.

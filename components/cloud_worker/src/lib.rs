@@ -3,6 +3,7 @@
 
 mod common;
 mod coprocessor_pool;
+pub mod dfs_gc;
 mod encryption;
 mod error;
 mod load_data;
@@ -367,6 +368,7 @@ fn start_server_impl(
         config.dfsgc.clone(),
         lifecycle.clone(),
     );
+    dfs_gc::spawn(&config, pd.clone(), dfs.clone(), lifecycle.clone());
 
     let txn_chunk_handler = Arc::new(TxnChunkHandler::new(
         config.txn_chunk_target_block_size,
@@ -1347,6 +1349,8 @@ pub struct Config {
     pub io_capacity: tikv::storage::config::IoCapacityConfig,
     /// Restart-only transaction upload admission;
     pub txn_chunk_limiter: TxnChunkLimiterConfig,
+    /// `[dfs-gc]`: disabled by default; enabled only in the TiBR worker.
+    pub dfs_gc: dfs_gc::DfsGcConfig,
     // Note: Fields of simple (not structure) type can not be the last. Otherwise serializing the
     // config will meet the "ValueAfterTable" error.
     // See https://docs.rs/toml/0.5.11/toml/ser/enum.Error.html#variant.ValueAfterTable.
@@ -1409,6 +1413,7 @@ impl Default for Config {
             resource_metering: Default::default(),
             black_list: BlackListConfigWithReqTypes::default(),
             io_capacity: Default::default(),
+            dfs_gc: Default::default(),
         }
     }
 }
@@ -1488,6 +1493,9 @@ impl Config {
         self.memory_profile_auto_dump.validate()?;
         self.resource_metering.validate()?;
         self.dfsgc.validate()?;
+        self.dfs_gc
+            .validate(&self.dfs)
+            .map_err(|err| format!("invalid dfs-gc config: {err:#}"))?;
         // Zero permits means `acquire().await` never returns, so every streaming
         // compaction would hang on its first segment.
         if self.compaction_streaming.enabled && self.ia.dfs_concurrency == 0 {

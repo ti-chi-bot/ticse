@@ -2486,6 +2486,7 @@ dependencies = [
 name = "cloud_worker"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "api_version",
  "async-trait",
  "bincode 1.3.3",

@@ -1927,6 +1927,7 @@ impl StatusServer {
     async fn dump_kvengine_stats(
         req: Request<Body>,
         engine: &kvengine::Engine,
+        raft: &rfengine::RfEngine,
     ) -> hyper::Result<Response<Body>> {
         let path = req.uri().path();
         let last = get_last_path_segment(path);
@@ -1964,24 +1965,35 @@ impl StatusServer {
             res = serde_json::to_string(&files_with_type);
         } else if path.starts_with("/kvengine/files") {
             // NOTE: Must be the last for /kvengine/files... paths.
-            let mut all_shard_files: Vec<(u64, Vec<u64>)> = engine
-                .get_all_shard_id_vers()
-                .iter()
-                .filter_map(|id_ver| {
-                    engine
-                        .get_shard(id_ver.id)
-                        .map(|shard| (shard.id, shard.get_all_files()))
-                })
-                .collect();
-            // add blacklist files to the collection of files in use,
-            // for simplicity, zero shard id represents the blacklist files
-            let blacklist_file_ids = engine
-                .get_files_in_blacklist()
-                .iter()
-                .copied()
-                .collect::<Vec<_>>();
-            all_shard_files.push((0, blacklist_file_ids));
-            res = serde_json::to_string(&all_shard_files);
+            let engine = engine.clone();
+            let raft = raft.clone();
+            let files = tokio::task::spawn_blocking(move || {
+                rfstore::store::collect_dfs_gc_file_ids(&raft, &engine)
+            })
+            .await;
+            let files = match files {
+                Ok(Ok(files)) => files,
+                Ok(Err(err)) => {
+                    return Ok(make_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        err.to_string(),
+                    ));
+                }
+                Err(err) => {
+                    return Ok(make_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        err.to_string(),
+                    ));
+                }
+            };
+            return Ok(match serde_json::to_string(&files) {
+                Ok(json) => Response::builder()
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-cse-dfs-gc-roots", "1")
+                    .body(Body::from(json))
+                    .unwrap(),
+                Err(err) => make_response(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+            });
         } else if path.starts_with("/kvengine/compactor") {
             let remote_urls = engine.comp_client.get_remote_compactors();
             res = serde_json::to_string_pretty(&remote_urls);
@@ -4916,7 +4928,7 @@ impl StatusServer {
                                 } else if path.starts_with("/kvengine/meta/") {
                                     Self::dump_kvengine_meta(req, &ctx.kvengine).await
                                 } else {
-                                    Self::dump_kvengine_stats(req, &ctx.kvengine).await
+                                    Self::dump_kvengine_stats(req, &ctx.kvengine, &ctx.rfengine).await
                                 }
                             }
                             (Method::POST, "/kvengine/online-snapshot/prepare") => {

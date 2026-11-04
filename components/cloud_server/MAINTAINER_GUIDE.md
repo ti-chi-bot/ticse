@@ -1280,6 +1280,10 @@ Storage engine operations.
 - Restore shard (ChangeSet based).
 - Online snapshot Store prepare and full-CF Region capture.
 - Metadata-only typed Region file-reference dumps.
+- `/kvengine/files` keeps its per-Region file-ID response and also includes
+  pending apply files and persisted shard metadata. A complete response carries
+  `x-cse-dfs-gc-roots: 1`; collection errors return HTTP 500 so DFS GC cannot
+  mistake partial roots for a complete inventory.
 - DFS file read and write helpers.
 - Schema notifications validate the 24-bit keyspace id (excluding the reserved
   unknown id) and require it to match the file header before querying Regions

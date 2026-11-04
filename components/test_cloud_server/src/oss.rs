@@ -1002,6 +1002,13 @@ impl ObjectStorageService {
                             .unwrap()
                             .to_owned(),
                         last_modified: last_modified.to_rfc3339(),
+                        etag: format!(
+                            "\"{:x}-{:x}-{:x}-{:x}\"",
+                            metadata.ino(),
+                            metadata.mtime(),
+                            metadata.mtime_nsec(),
+                            metadata.len(),
+                        ),
                         storage_class: STORAGE_CLASS_DEFAULT.to_owned(),
                         size: metadata.len(),
                     })

@@ -2,6 +2,7 @@
 // Modifications Copyright 2025 PingCAP, Inc.
 
 mod check_leader;
+mod dfs_gc;
 mod disk_checker;
 mod gc;
 mod gc_states;
@@ -16,6 +17,7 @@ mod txn_file_lock_resolve;
 
 pub use self::{
     check_leader::{Runner as CheckLeaderRunner, Task as CheckLeaderTask},
+    dfs_gc::collect_dfs_gc_file_ids,
     disk_checker::{Runner as DiskCheckRunner, Task as DiskCheckTask},
     gc::{GcRunner, GcTask},
     pd::{

@@ -94,6 +94,10 @@ impl GetObjectOptions {
 #[serde(rename_all = "PascalCase")]
 pub struct ListObjectContent {
     pub key: String,
+    /// Opaque object identity returned by the storage service, including
+    /// quotes.
+    #[serde(rename = "ETag")]
+    pub etag: String,
     pub last_modified: String,
     pub storage_class: String,
     pub size: u64, // in bytes.

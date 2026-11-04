@@ -253,6 +253,16 @@ pub trait Dfs: Any + Sync + Send {
         Err(Error::Other("delete_object is unsupported".to_string()))
     }
 
+    /// Deletes an object only if its current ETag matches the observed ETag.
+    ///
+    /// Returns true if deleted or already absent, and false if the precondition
+    /// failed. Unsupported backends must fail without an unconditional delete.
+    async fn delete_object_if_match(&self, _key: String, _etag: String) -> Result<bool> {
+        Err(Error::Other(
+            "delete_object_if_match is unsupported".to_string(),
+        ))
+    }
+
     async fn object_size(&self, _key: String, _file_name: String) -> Result<u64> {
         Err(Error::Other("object_size is unsupported".to_string()))
     }

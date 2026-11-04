@@ -1,0 +1,114 @@
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use kvengine::{ShardMeta, util::TxnFileRefPropertyHelper};
+use tikv_util::box_err;
+
+use crate::{Result, store::peer_storage::load_engine_meta_from_wb};
+
+/// Collects durable DFS roots for the existing Store file-list endpoint.
+///
+/// Current applied files and pending apply files protect the online engine.
+/// Persisted metadata also covers prepare work that has not started. Any
+/// incomplete scan fails the request; the caller must not use partial roots
+/// for deletion.
+///
+/// TODO: After raft-group backup lands, also retain the active export state's
+/// initial snapshot files and `dependency_objects`, and the file references in
+/// committed Raft entries above `min(data_persisted_log_index, exported_index)`
+/// using the exporter's entry dependency extraction. Recovery and export replay
+/// open those files, and they may already be absent from the current shard.
+pub fn collect_dfs_gc_file_ids(
+    raft: &rfengine::RfEngine,
+    kv: &kvengine::Engine,
+) -> Result<Vec<(u64, Vec<u64>)>> {
+    let mut roots = BTreeMap::<u64, BTreeSet<u64>>::new();
+    let peers = raft.get_region_peer_map();
+    for (&region_id, &peer_id) in &peers {
+        if region_id == 0 {
+            continue;
+        }
+        let mut wb = rfengine::WriteBatch::new();
+        for (key, value) in raft.get_peer_all_states(peer_id, false) {
+            wb.set_state(peer_id, region_id, 0, &key, &value);
+        }
+        let meta = load_engine_meta_from_wb(&wb, raft.get_engine_id(), peer_id).ok_or_else(
+            || -> crate::Error { box_err!("missing DFS GC metadata for peer {}", peer_id) },
+        )?;
+        if meta.id != region_id {
+            return Err(box_err!("mismatched DFS GC metadata for peer {}", peer_id));
+        }
+        collect_meta_files(&meta, roots.entry(region_id).or_default())?;
+    }
+    // Pending files must be read before applied files: apply installs the new
+    // data before removing its pending record, so this order cannot miss that
+    // handoff. The safe shard walk also retains split parents during collection.
+    for (id, shard) in kv.safe_collect_all_shards()? {
+        let files = roots.entry(id).or_default();
+        files.extend(shard.get_unapplied_pending_files());
+        files.extend(shard.get_all_files());
+    }
+    if peers != raft.get_region_peer_map() {
+        return Err(box_err!("peer set changed while collecting DFS GC roots"));
+    }
+    roots
+        .entry(0)
+        .or_default()
+        .extend(kv.get_files_in_blacklist().iter().copied());
+    Ok(roots
+        .into_iter()
+        .map(|(id, files)| (id, files.into_iter().collect()))
+        .collect())
+}
+
+fn collect_meta_files(meta: &ShardMeta, files: &mut BTreeSet<u64>) -> Result<()> {
+    files.extend(meta.all_files().keys().copied());
+    if meta.schema.is_valid() {
+        files.insert(meta.schema.file_id());
+    }
+    let refs = TxnFileRefPropertyHelper::from_property(meta.get_property(kvengine::TXN_FILE_REF))?;
+    files.extend(refs.get_all_chunk_ids());
+    if let Some(parent) = &meta.parent {
+        collect_meta_files(parent, files)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use kvengine::{FileMeta, PendingFileType};
+
+    use super::*;
+    use crate::store::{
+        RAFT_INIT_LOG_INDEX,
+        peer_storage::{load_engine_meta, write_engine_meta},
+        tests::new_test_engines,
+    };
+
+    #[test]
+    fn test_collect_protects_persisted_meta_and_unapplied_files() {
+        let (engines, _dir) = new_test_engines();
+        // A file recorded only in persisted metadata is still a root.
+        let mut meta = load_engine_meta(&engines.raft, 1, 1).unwrap();
+        let mut file = kvenginepb::L0Create::default();
+        file.id = 41;
+        meta.add_file(41, FileMeta::from_l0_table(&file));
+        let mut wb = rfengine::WriteBatch::new();
+        write_engine_meta(&mut wb, 1, &meta);
+        engines.raft.write(wb).unwrap();
+        engines.kv.track_unapplied_pending_files_txn_file(
+            1,
+            RAFT_INIT_LOG_INDEX + 1,
+            PendingFileType::TxnFile,
+            vec![44],
+        );
+
+        let roots = collect_dfs_gc_file_ids(&engines.raft, &engines.kv).unwrap();
+
+        let files = &roots.iter().find(|(id, _)| *id == 1).unwrap().1;
+        for file in [41, 44] {
+            assert!(files.contains(&file), "missing protected file {}", file);
+        }
+    }
+}
