@@ -6,6 +6,11 @@ worker (`tikv-worker`) when `[dfs-gc] enabled` is set; every other worker
 deployment keeps it disabled. It shares that process's PD client, security
 manager, and DFS, and also its failure domain: a panic in DFS GC exits TiBR.
 
+DFS GC never deletes an SST outright. It moves an unreferenced SST to the
+recycle path `<prefix>/gc_deleted/`, and a bucket lifecycle rule on that path
+deletes it later. If a bug ever moves a file that is still in use, readers fail
+on the missing key while the data can still be restored.
+
 The process reuses `/kvengine/files` on every TiKV store discovered through PD.
 That endpoint includes applied files, persisted shard metadata, pending apply
 files, and blacklist entries. The response must advertise
@@ -26,12 +31,9 @@ TODOs are in `collect_dfs_gc_file_ids` and `RetainedRootCollector::collect`.
 ## Run
 
 Add a `[dfs-gc]` section to the TiBR worker configuration. DFS GC also uses that
-configuration's `pd`, `security`, `dfs`, and `data-dir`. Changes require a
-restart:
+configuration's `pd`, `security`, and `dfs`. Changes require a restart:
 
 ```toml
-data-dir = "/var/lib/tikv-worker"
-
 [pd]
 endpoints = ["pd:2379"]
 
@@ -52,13 +54,23 @@ zero-ref-grace = "72h"
 min-object-age = "1h"
 round-timeout = "30m"
 concurrency = 16
-# Enable permanent reclamation after reviewing candidate records.
+# Move eligible SSTs to the recycle path after reviewing the candidates.
 delete = false
 ```
 
 DFS credentials and TLS come from the same environment overrides as the worker.
 The bucket and cluster prefix must be explicit. Do not share a prefix among
 independent clusters. With `delete = false` the process only records candidates.
+
+Before setting `delete = true`:
+
+- configure a lifecycle rule that expires objects under
+  `<prefix>/gc_deleted/`. Its retention is the recovery window; start long
+  (30 days) and shorten it only after moves have proven safe;
+- alert on missing-SST read errors and on
+  `round_total{result="recycled_in_use"}`;
+- grant the worker `PutObject` and `DeleteObject` in addition to list and get;
+- rehearse the recovery below once.
 
 ## Monitoring
 
@@ -67,52 +79,63 @@ metrics. Gauges describe the last completed round; counters accumulate.
 
 - `round_total{result}`: `success`, `delete_failed`, `timeout`, or the first
   failed step (`not_due`, `store_roots`, `lightweight_backup`, `backup_roots`,
-  `listing`, `topology_changed`, `persist`). `last_success_timestamp_seconds`
-  and `round_duration_seconds{phase}` show progress and slow phases.
+  `listing`, `topology_changed`, `recycled_in_use`).
+  `last_success_timestamp_seconds` and `round_duration_seconds{phase}` show
+  progress and slow phases.
 - `objects{state}` and `bytes{state}` split canonical SSTs into `store_ref`
   (used by a Store, possibly also by a backup), `backup_only_ref` (pinned only
   by retained backups), and the unreferenced `too_young`, `candidate`, and
-  `eligible`. The five states add up to every canonical SST.
+  `eligible`. These five states add up to every canonical SST. `recycled`
+  counts the SSTs in the recycle path that have not expired yet.
 - `unreferenced_bytes{age}` and `oldest_candidate_age_seconds` show the backlog
   by time since an object first lost all roots; with `delete = false` this is
   the reclaimable amount.
 - `deleted_objects_total`, `deleted_bytes_total`, and
-  `delete_failures_total{reason}` (`precondition` or `error`) report deletion.
+  `delete_failures_total{reason}` (`precondition` or `error`) report moves to
+  the recycle path.
 - `roots{source}`, `stores`, and `enabled{delete}` describe the root inventory
-  and whether deletion is on.
+  and whether moves are on.
 
-Per-object details stay in `candidates.json`; metrics carry no per-file labels.
+Metrics carry no per-file labels. Each round logs its summary and a sample of
+the ready candidates for spot checks.
 
 ## Grace period and ownership
 
 DFS GC deliberately does not discover Cop, remote compaction, or background
 job workers, and does not impose new task deadlines. The default and minimum
 zero-reference grace is three days. This is an operational assumption: ordinary
-reads, delayed compaction results, and restore/pack/copy/unpack work must finish
-within that period after their source files lose all durable roots. Increase
-the grace to cover the longest supported task and delivery delay. An indefinitely
-stalled task is not protected merely because its process still exists.
+reads, delayed compaction results, restore/pack/copy/unpack work, and online
+snapshot branches or packs must finish within that period after their source
+files lose all durable roots. The recycle retention does not extend this
+period, because a moved object no longer exists at its original key. Increase
+the grace to cover the longest supported task and delivery delay. An
+indefinitely stalled task is not protected merely because its process still
+exists.
 
 Persistent references do not expire under this assumption: current shard data,
 pending work, and retained backup manifests remain roots for as long as their
-owners reference them.
+owners reference them. A file that such a task publishes after it was first
+seen unreferenced simply stops being a candidate.
 
-Enable it in one process per namespace. A process that cannot take the lock
-logs an error and keeps serving without DFS GC. Its lock and candidate history live in
-`<data-dir>/dfs_gc`, which must be persistent and shared across replacement
-instances; an exclusive file lock prevents concurrent processes using the same
-directory. Distinct data directories do not provide distributed leader
-election. Losing the candidate file starts a full new grace period. A malformed
-state file or namespace mismatch stops the process.
+Candidate history lives only in memory. A restart starts a full new grace
+period for every object. So does a gap of more than
+`3 * round-interval + 2 * round-timeout` (four hours by default, about one
+missed round) between complete rounds, because roots were unobserved in
+between. The process must therefore
+run longer than `zero-ref-grace` without a restart before anything is moved;
+`oldest_candidate_age_seconds` shows how far it has come. Enable GC in one
+process per namespace. Nothing enforces that: overlapping processes are safe,
+since each observes a full grace period and a move is idempotent, but they
+duplicate the work.
 
-## Round and deletion semantics
+## Round and move semantics
 
 Each non-overlapping round collects every store, reads retained manifests, and
 completes the entire object listing before it updates candidate history. Store
 collection must finish within 30 seconds, and PD store membership is checked
 again after listing. Missing stores, an old endpoint, malformed metadata,
-incomplete pagination, or listing errors prevent history advancement and
-deletion.
+incomplete pagination, or listing errors prevent history advancement and any
+move.
 
 Only canonical `<prefix>/<hash>/<16-hex-id>.sst` keys are candidates. Objects
 younger than `min-object-age` are ignored. An absent object must appear in at
@@ -122,21 +145,29 @@ the listing, or changing ETag/modification time/size restarts its history.
 Failed rounds do not advance the history. There are no catch-up rounds after
 downtime.
 
-The entire candidate file is atomically persisted and synchronized before any
-delete request. A crash or termination after this point still requires fresh
-roots and another complete round before retrying deletion. Delete failures
-remain candidates; HTTP precondition failures retain the changed object. Each
-round logs its summary and updates the metrics above.
-Candidate identities and first-observed times are available in
-`<data-dir>/dfs_gc/candidates.json`.
-
-Deletion currently requires AWS S3's conditional `DeleteObject` with `If-Match`.
-Unsupported providers fail closed; there is no unconditional-delete fallback.
-The ETag protects against content replacement, not resurrection of identical
+A move copies the object to `<prefix>/gc_deleted/<key without the prefix>` and
+then deletes the original with AWS S3's conditional `DeleteObject` and
+`If-Match`. There is no unconditional-delete fallback: when a delete fails after
+its copy, as on a provider without conditional delete, the round stops moving.
+A failed copy or a failed precondition keeps the original, which stays a
+candidate; a copy left in the recycle path expires on its own. An object that
+disappeared after it was listed is skipped. The copy drops the object's tags, so
+only the rule on the recycle path expires it, and its retention counts from the
+copy, not from the original object's creation. The
+ETag protects against content replacement, not resurrection of identical
 content. Published SST identities must remain immutable; an old file cannot be
-made live again merely by copying or retagging the same key. Disable the old
-DFS GC deletion loop and ensure bucket lifecycle rules cannot delete these SSTs
-before the new collector's grace and root checks.
+made live again merely by copying or retagging the same key.
+
+Every round also checks the recycle path. A referenced SST that is missing at
+its original key and present in the recycle path fails the round with
+`recycled_in_use`, and GC moves nothing until the object is restored. This
+catches a file that was missing from the roots when it was moved and is
+reported later. A file that the roots never report shows up only as read
+errors.
+
+Disable the old DFS GC tagging loop in a namespace before enabling moves; it
+does not read backup manifests. Keep the `deleted=true` lifecycle rule: other
+file types still rely on it.
 
 Legacy lightweight backup manifests currently block the round: their physical
 WAL can reference SSTs outside the packed manifest format. Keep the existing
@@ -144,3 +175,19 @@ retention policy until those restore points have expired normally; DFS GC does
 not delete them or infer that they are expired. Archived packages, WAL, Raft
 segments, blobs, columnar files and vector/FTS files are outside this SST
 reclamation scope.
+
+## Recovering a wrongly moved SST
+
+1. Disable the lifecycle rule on `<prefix>/gc_deleted/` first, so that nothing
+   else expires.
+2. Stop further moves: set `delete = false` or `enabled = false` and restart the
+   worker.
+3. Run `cse-ctl dfs-gc-restore --config <worker config>`. It copies every
+   recycled SST whose original key is empty back to that key. Restoring more
+   than necessary is safe: an unused object becomes a candidate again and waits
+   another grace period.
+4. Confirm that reads recover, and find the cause before re-enabling moves and
+   the lifecycle rule.
+
+A wrong move is noticed only if something reads the file within the recycle
+retention.

@@ -21,7 +21,7 @@ use prometheus::*;
 lazy_static! {
     pub static ref DFS_GC_ENABLED: IntGaugeVec = register_int_gauge_vec!(
         "tikv_worker_dfs_gc_enabled",
-        "1 when DFS GC runs in this process; `delete` tells deletion from audit-only",
+        "1 when DFS GC runs in this process; `delete` tells moving objects from audit-only",
         &["delete"]
     )
     .unwrap();
@@ -45,13 +45,13 @@ lazy_static! {
     .unwrap();
     pub static ref DFS_GC_OBJECTS: IntGaugeVec = register_int_gauge_vec!(
         "tikv_worker_dfs_gc_objects",
-        "Canonical SST objects in the last completed round by reference state",
+        "SST objects in the last completed round: canonical ones by reference state, and `recycled` for the recycle path",
         &["state"]
     )
     .unwrap();
     pub static ref DFS_GC_BYTES: IntGaugeVec = register_int_gauge_vec!(
         "tikv_worker_dfs_gc_bytes",
-        "Bytes of canonical SST objects in the last completed round by reference state",
+        "Bytes of the SST objects counted by tikv_worker_dfs_gc_objects",
         &["state"]
     )
     .unwrap();
@@ -79,17 +79,17 @@ lazy_static! {
     .unwrap();
     pub static ref DFS_GC_DELETED_OBJECTS: IntCounter = register_int_counter!(
         "tikv_worker_dfs_gc_deleted_objects_total",
-        "SST objects deleted by DFS GC"
+        "SST objects moved to the recycle path by DFS GC"
     )
     .unwrap();
     pub static ref DFS_GC_DELETED_BYTES: IntCounter = register_int_counter!(
         "tikv_worker_dfs_gc_deleted_bytes_total",
-        "Bytes of SST objects deleted by DFS GC"
+        "Bytes of SST objects moved to the recycle path by DFS GC"
     )
     .unwrap();
     pub static ref DFS_GC_DELETE_FAILURES: IntCounterVec = register_int_counter_vec!(
         "tikv_worker_dfs_gc_delete_failures_total",
-        "DFS GC deletes not performed; `precondition` retained a changed object",
+        "DFS GC moves not completed; `precondition` retained a changed object",
         &["reason"]
     )
     .unwrap();

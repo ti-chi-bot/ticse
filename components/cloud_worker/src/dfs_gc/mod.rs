@@ -16,17 +16,20 @@
 //!
 //! The loop runs on a dedicated thread of the TiBR worker process when
 //! `[dfs-gc] enabled` is set. Every other worker deployment leaves it disabled.
+//!
+//! GC never deletes an SST outright. It moves the object to the recycle path
+//! `<prefix>/gc_deleted/`, where a bucket lifecycle rule expires it later.
+//! Until then [`restore_recycled`] can put it back.
 
 mod metrics;
+mod recycle;
 mod state;
 #[cfg(test)]
 mod tests;
 
 use std::{
     collections::{BTreeMap, HashSet},
-    fs::{File, OpenOptions},
     num::NonZeroUsize,
-    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -34,7 +37,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use chrono::{DateTime, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
-use kvengine::dfs::{DFSConfig, Dfs, FileType, try_parse_sst_file_id};
+use kvengine::dfs::{self, DFSConfig, Dfs, FileType, Tagging, try_parse_sst_file_id};
 use kvproto::metapb::Store;
 use native_br::gc::{RetainedRootCollector, find_lightweight_backup};
 use pd_client::{PdClient, util::get_all_stores_except_tiflash_async};
@@ -42,14 +45,17 @@ use security::SecurityManager;
 use slog_global::{error, info, warn};
 use tikv_util::{config::ReadableDuration, sys::thread::StdThreadBuildWrapper};
 
+pub use self::recycle::{RestoreSummary, restore_recycled};
 use self::{
     metrics::*,
-    state::{Object, Scope, State},
+    recycle::{original_key, recycle_key},
+    state::{Object, State},
 };
 use crate::worker_limiter::WorkerLifecycle;
 
-/// Subdirectory of the worker `data-dir` holding the lock and candidate state.
-const DATA_SUBDIR: &str = "dfs_gc";
+/// Ready candidates named in each round's log for spot checks. Candidate
+/// history is not persisted, so the log is where an audit finds them.
+const READY_SAMPLE_SIZE: usize = 20;
 
 /// `[dfs-gc]`: DFS GC switches and round timing. Restart-only.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -60,15 +66,17 @@ pub struct DfsGcConfig {
     pub enabled: bool,
     /// Minimum delay between the end of one round and the start of the next.
     pub round_interval: ReadableDuration,
-    /// How long an object must stay unreferenced before deletion.
+    /// How long an object must stay unreferenced before it is moved to the
+    /// recycle path.
     pub zero_ref_grace: ReadableDuration,
     /// Objects modified more recently than this are never candidates.
     pub min_object_age: ReadableDuration,
-    /// Upper bound of one round, including deletion.
+    /// Upper bound of one round, including moves.
     pub round_timeout: ReadableDuration,
-    /// Concurrent Store root requests, manifest reads, and deletes.
+    /// Concurrent Store root requests, manifest reads, and moves.
     pub concurrency: usize,
-    /// Permanently delete eligible objects. Otherwise only record candidates.
+    /// Move eligible objects to the recycle path, which removes them from
+    /// their original keys. Otherwise only record candidates.
     pub delete: bool,
 }
 
@@ -121,8 +129,7 @@ impl DfsGcConfig {
 }
 
 /// Starts DFS GC on a dedicated thread when `[dfs-gc] enabled` is set. A setup
-/// failure, such as another process holding the data directory, only disables
-/// GC in this process.
+/// failure only disables GC in this process.
 pub(crate) fn spawn(
     config: &crate::Config,
     pd: Arc<dyn PdClient>,
@@ -133,10 +140,9 @@ pub(crate) fn spawn(
         return;
     }
     let gc_config = config.dfs_gc.clone();
-    let data_dir = PathBuf::from(&config.data_dir).join(DATA_SUBDIR);
     std::thread::Builder::new()
         .name("dfs-gc".into())
-        .spawn_wrapper(move || match Worker::open(gc_config, pd, dfs, &data_dir) {
+        .spawn_wrapper(move || match Worker::open(gc_config, pd, dfs) {
             Ok(mut worker) => worker.run(&lifecycle),
             Err(err) => error!("DFS GC disabled: setup failed"; "error" => ?err),
         })
@@ -147,49 +153,31 @@ struct Worker {
     config: DfsGcConfig,
     pd: Arc<dyn PdClient>,
     dfs: Arc<dyn Dfs>,
+    cluster_id: u64,
+    bucket: String,
     state: State,
-    state_path: PathBuf,
     backups: RetainedRootCollector,
-    _lock: File,
 }
 
 impl Worker {
-    /// Locks persistent history under `data_dir` and loads it for this
-    /// cluster and DFS namespace.
-    fn open(
-        config: DfsGcConfig,
-        pd: Arc<dyn PdClient>,
-        dfs: Arc<dyn Dfs>,
-        data_dir: &Path,
-    ) -> Result<Self> {
-        std::fs::create_dir_all(data_dir)?;
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(data_dir.join("LOCK"))?;
-        fs2::FileExt::try_lock_exclusive(&lock).context("another DFS GC process owns data-dir")?;
-        let scope = Scope {
-            cluster_id: pd.get_cluster_id()?,
-            bucket: dfs.get_storage_name(),
-            prefix: dfs.get_prefix(),
-        };
+    /// Starts with an empty candidate history for this cluster and DFS
+    /// namespace.
+    fn open(config: DfsGcConfig, pd: Arc<dyn PdClient>, dfs: Arc<dyn Dfs>) -> Result<Self> {
+        let cluster_id = pd.get_cluster_id()?;
+        let bucket = dfs.get_storage_name();
         ensure!(
-            !scope.bucket.is_empty() && !scope.prefix.trim_matches('/').is_empty(),
+            !bucket.is_empty() && !dfs.get_prefix().trim_matches('/').is_empty(),
             "DFS GC requires an explicit bucket and nonempty cluster prefix"
         );
-        let state_path = data_dir.join("candidates.json");
-        let state = State::load(&state_path, scope)?;
-        info!("DFS GC started"; "delete" => config.delete, "data_dir" => %data_dir.display());
+        info!("DFS GC started"; "delete" => config.delete);
         Ok(Self {
             config,
             pd,
             dfs,
-            state,
-            state_path,
+            cluster_id,
+            bucket,
+            state: State::default(),
             backups: RetainedRootCollector::default(),
-            _lock: lock,
         })
     }
 
@@ -213,8 +201,8 @@ impl Worker {
             .set(1);
         while lifecycle.is_accepting() {
             let timeout = self.config.round_timeout.0;
-            // A timed-out round is dropped before it saves history or, after
-            // saving, part way through deletion; both are safe to retry.
+            // A timed-out round is dropped before it advances history or,
+            // after that, part way through its moves; both are safe to retry.
             let result = match runtime.block_on(tokio::time::timeout(timeout, self.round())) {
                 Ok(Ok(summary)) => {
                     summary.publish();
@@ -222,7 +210,7 @@ impl Worker {
                         DFS_GC_LAST_SUCCESS_TIMESTAMP.set(Utc::now().timestamp());
                         "success"
                     } else {
-                        error!("DFS GC deletes failed; candidates retained for the next round";
+                        error!("DFS GC moves failed; candidates retained for the next round";
                             "failed" => summary.delete_errors);
                         "delete_failed"
                     }
@@ -249,7 +237,6 @@ impl Worker {
     async fn round(&mut self) -> std::result::Result<RoundSummary, (Stage, anyhow::Error)> {
         let started = Utc::now();
         self.check_due(started).map_err(|e| (Stage::NotDue, e))?;
-        let round_id = uuid::Uuid::new_v4().to_string();
         let mut summary = RoundSummary::default();
         let mut phase = Instant::now();
 
@@ -274,7 +261,7 @@ impl Worker {
             .backups
             .collect(
                 self.dfs.as_ref(),
-                self.state.scope.cluster_id,
+                self.cluster_id,
                 NonZeroUsize::new(self.config.concurrency).unwrap(),
             )
             .await
@@ -283,12 +270,12 @@ impl Worker {
         summary.backup_sst_roots = durable.len();
         let durable_keys: HashSet<&str> = durable
             .iter()
-            .filter(|root| root.bucket == self.state.scope.bucket)
+            .filter(|root| root.bucket == self.bucket)
             .map(|root| root.key.as_str())
             .collect();
         observe_phase("backup_roots", &mut phase);
 
-        let absent = self
+        let (absent, recycled_roots) = self
             .list_inventory(started, &live, &durable_keys, &mut summary)
             .await
             .map_err(|e| (Stage::Listing, e))?;
@@ -297,18 +284,28 @@ impl Worker {
         self.check_topology(&topology)
             .await
             .map_err(|e| (Stage::TopologyChanged, e))?;
+        let lost = self
+            .find_recycled_in_use(&recycled_roots)
+            .await
+            .map_err(|e| (Stage::Listing, e))?;
+        if let Some(key) = lost {
+            return Err((
+                Stage::RecycledInUse,
+                anyhow!("referenced SST {key} exists only in the recycle path; restore it"),
+            ));
+        }
         let ready = self
-            .commit_history(round_id.clone(), started, absent)
-            .map_err(|e| (Stage::Persist, e))?;
+            .advance_history(started, absent)
+            .map_err(|e| (Stage::NotDue, e))?;
         summary.record_candidates(&self.state, &ready, started);
-        observe_phase("persist", &mut phase);
+        observe_phase("candidates", &mut phase);
 
         if self.config.delete {
-            self.delete(&ready, &mut summary).await;
+            self.recycle(&ready, &mut summary).await;
             observe_phase("delete", &mut phase);
         }
-        info!("DFS GC round complete"; "round_id" => round_id, "summary" => ?summary,
-            "shadow" => !self.config.delete);
+        info!("DFS GC round complete"; "summary" => ?summary, "shadow" => !self.config.delete,
+            "ready_sample" => ?&ready[..ready.len().min(READY_SAMPLE_SIZE)]);
         Ok(summary)
     }
 
@@ -347,17 +344,20 @@ impl Worker {
         Ok((roots.into_iter().flatten().collect(), topology))
     }
 
-    /// Lists the whole namespace, classifies every canonical SST, and returns
-    /// the old enough unreferenced ones.
+    /// Lists the whole namespace and classifies every canonical SST. Returns
+    /// the old enough unreferenced ones, and the original keys of recycled
+    /// SSTs that a root references.
     async fn list_inventory(
         &self,
         started: DateTime<Utc>,
         live: &HashSet<u64>,
         durable_keys: &HashSet<&str>,
         summary: &mut RoundSummary,
-    ) -> Result<BTreeMap<String, Object>> {
+    ) -> Result<(BTreeMap<String, Object>, Vec<String>)> {
         let old_before = started - chrono::Duration::from_std(self.config.min_object_age.0)?;
+        let prefix = self.dfs.get_prefix();
         let mut absent = BTreeMap::new();
+        let mut recycled_roots = Vec::new();
         let mut cursor = String::new();
         loop {
             let (objects, truncated, next) = self.dfs.list(&cursor, None, None).await?;
@@ -372,7 +372,14 @@ impl Worker {
                 };
                 // A filename match is insufficient: never sweep packed/task copies or
                 // another namespace with the same numeric ID.
-                if listed.key != self.dfs.file_key(id, FileType::Sst) {
+                let canonical = self.dfs.file_key(id, FileType::Sst);
+                if listed.key != canonical {
+                    if original_key(&prefix, &listed.key).as_deref() == Some(canonical.as_str()) {
+                        summary.recycled.add(listed.size);
+                        if live.contains(&id) || durable_keys.contains(canonical.as_str()) {
+                            recycled_roots.push(canonical);
+                        }
+                    }
                     continue;
                 }
                 if live.contains(&id) {
@@ -413,7 +420,7 @@ impl Worker {
                 None => break,
             }
         }
-        Ok(absent)
+        Ok((absent, recycled_roots))
     }
 
     async fn check_topology(&self, topology: &[(u64, String, i32)]) -> Result<()> {
@@ -425,62 +432,148 @@ impl Worker {
         Ok(())
     }
 
-    /// Persists the completed round's history before any delete and returns
-    /// the candidates eligible for deletion.
-    fn commit_history(
+    /// Returns a referenced SST that is missing at its original key and left
+    /// only in the recycle path, if any. Such a file was moved while in use,
+    /// so the round must not move anything else.
+    ///
+    /// `recycled_roots` is normally empty or tiny: a recycled copy whose
+    /// original still exists is left behind when the object changed or
+    /// regained a reference before its original was deleted.
+    async fn find_recycled_in_use(&self, recycled_roots: &[String]) -> Result<Option<String>> {
+        let dfs = &self.dfs;
+        let mut checks = stream::iter(recycled_roots)
+            .map(|key| async move { (key, dfs.exist(key.clone(), key.clone()).await) })
+            .buffer_unordered(self.config.concurrency);
+        while let Some((key, exists)) = checks.next().await {
+            if !exists? {
+                return Ok(Some(key.clone()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Advances the in-memory history with the completed round and returns
+    /// the candidates whose grace period has elapsed.
+    fn advance_history(
         &mut self,
-        round_id: String,
         started: DateTime<Utc>,
         absent: BTreeMap<String, Object>,
     ) -> Result<Vec<String>> {
+        let round_interval = self.config.round_interval.0;
+        // Complete rounds start at most `round_interval + round_timeout`
+        // apart. One missed round keeps the history, with an interval of
+        // slack for scheduling delays; a longer gap times every object again.
+        let max_round_gap = 2 * (round_interval + self.config.round_timeout.0) + round_interval;
         let (next, ready) = self.state.complete_round(
-            round_id,
             started,
             absent,
-            chrono::Duration::from_std(self.config.round_interval.0)?,
+            chrono::Duration::from_std(round_interval)?,
+            chrono::Duration::from_std(max_round_gap)?,
             chrono::Duration::from_std(self.config.zero_ref_grace.0)?,
         )?;
-        next.save(&self.state_path)?;
         self.state = next;
         Ok(ready)
     }
 
-    /// Conditionally deletes eligible candidates. Failed deletes remain
-    /// candidates for a later round.
-    async fn delete(&self, ready: &[String], summary: &mut RoundSummary) {
-        let dfs = &self.dfs;
+    /// Moves eligible candidates to the recycle path. An object whose move
+    /// fails keeps its original and remains a candidate for a later round; a
+    /// copy left in the recycle path expires on its own.
+    async fn recycle(&self, ready: &[String], summary: &mut RoundSummary) {
         let candidates = &self.state.candidates;
-        let mut requests = stream::iter(ready)
+        let mut moves = stream::iter(ready)
             .map(|key| async move {
                 let object = &candidates[key].object;
-                let result = dfs
-                    .delete_object_if_match(key.clone(), object.etag.clone())
-                    .await;
-                (key, object.size, result)
+                (
+                    key,
+                    object.size,
+                    self.move_to_recycle(key, &object.etag).await,
+                )
             })
             .buffer_unordered(self.config.concurrency);
-        while let Some((key, size, result)) = requests.next().await {
-            match result {
-                Ok(true) => {
+        while let Some((key, size, moved)) = moves.next().await {
+            match moved {
+                Moved::Recycled => {
                     summary.deleted.add(size);
                     DFS_GC_DELETED_OBJECTS.inc();
                     DFS_GC_DELETED_BYTES.inc_by(size);
                 }
-                Ok(false) => {
+                Moved::Changed => {
                     summary.precondition_failures += 1;
                     DFS_GC_DELETE_FAILURES
                         .with_label_values(&["precondition"])
                         .inc();
                     warn!("DFS GC object changed; retained"; "key" => key);
                 }
-                Err(err) => {
+                Moved::Gone => {}
+                Moved::CopyFailed(err) => {
                     summary.delete_errors += 1;
                     DFS_GC_DELETE_FAILURES.with_label_values(&["error"]).inc();
-                    error!("DFS GC delete failed"; "key" => key, "error" => %err);
+                    error!("DFS GC copy to the recycle path failed"; "key" => key, "error" => %err);
+                }
+                Moved::DeleteFailed(err) => {
+                    summary.delete_errors += 1;
+                    DFS_GC_DELETE_FAILURES.with_label_values(&["error"]).inc();
+                    error!("DFS GC delete failed after the copy; no more moves in this round";
+                        "key" => key, "error" => %err);
+                    // Copying on while originals cannot be deleted, as on a
+                    // provider without conditional delete or a role without
+                    // `DeleteObject`, would only fill the recycle path.
+                    break;
                 }
             }
         }
     }
+
+    /// Copies one candidate to its recycle key, then deletes the original
+    /// only if it is still the listed object.
+    async fn move_to_recycle(&self, key: &str, etag: &str) -> Moved {
+        let prefix = self.dfs.get_prefix();
+        let Some(target) = recycle_key(&prefix, key) else {
+            return Moved::CopyFailed(dfs::Error::Other(format!("{key} is outside {prefix}")));
+        };
+        // Drop the tags: a copy that kept the `deleted=true` tag of the old
+        // DFS GC would expire by that tag's lifecycle rule instead of the
+        // recycle path's own.
+        let copied = self
+            .dfs
+            .raw_copy_object(
+                &format!("{}/{key}", self.bucket),
+                &target,
+                Some(&Tagging::default()),
+                None,
+            )
+            .await;
+        if let Err(err) = copied {
+            // A listed object can expire, or another GC process can move it,
+            // before this round reaches it.
+            return match self.dfs.exist(key.to_owned(), key.to_owned()).await {
+                Ok(false) => Moved::Gone,
+                _ => Moved::CopyFailed(err),
+            };
+        }
+        match self
+            .dfs
+            .delete_object_if_match(key.to_owned(), etag.to_owned())
+            .await
+        {
+            Ok(true) => Moved::Recycled,
+            Ok(false) => Moved::Changed,
+            Err(err) => Moved::DeleteFailed(err),
+        }
+    }
+}
+
+/// What happened to one candidate that a round tried to move.
+enum Moved {
+    /// Copied to the recycle path and deleted at its original key.
+    Recycled,
+    /// Changed after it was listed, so the original was kept.
+    Changed,
+    /// Disappeared after it was listed.
+    Gone,
+    CopyFailed(dfs::Error),
+    /// The copy succeeded, but the original is still in place.
+    DeleteFailed(dfs::Error),
 }
 
 /// The first failed step of a round, used as its result label.
@@ -492,7 +585,9 @@ enum Stage {
     BackupRoots,
     Listing,
     TopologyChanged,
-    Persist,
+    /// A referenced SST exists only in the recycle path. This needs an
+    /// operator: restore the recycled objects before GC can continue.
+    RecycledInUse,
 }
 
 impl Stage {
@@ -504,7 +599,7 @@ impl Stage {
             Stage::BackupRoots => "backup_roots",
             Stage::Listing => "listing",
             Stage::TopologyChanged => "topology_changed",
-            Stage::Persist => "persist",
+            Stage::RecycledInUse => "recycled_in_use",
         }
     }
 }
@@ -557,6 +652,9 @@ struct RoundSummary {
     eligible: Usage,
     unreferenced_bytes: [u64; UNREFERENCED_AGE_BUCKETS.len()],
     oldest_candidate_age_secs: i64,
+    /// SSTs in the recycle path that the lifecycle rule has not expired yet.
+    recycled: Usage,
+    /// Moved to the recycle path in this round.
     deleted: Usage,
     precondition_failures: u64,
     delete_errors: u64,
@@ -589,6 +687,7 @@ impl RoundSummary {
             ("too_young", self.too_young),
             ("candidate", self.candidate),
             ("eligible", self.eligible),
+            ("recycled", self.recycled),
         ] {
             DFS_GC_OBJECTS
                 .with_label_values(&[state])

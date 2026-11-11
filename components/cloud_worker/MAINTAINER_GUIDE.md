@@ -1562,10 +1562,17 @@ Why a dedicated thread:
 small runtime when `[dfs-gc] enabled` is set. Only the namespace's single
 long-running TiBR worker enables it; every other deployment keeps the default
 `false`. It reuses the worker's PD client, security manager, and DFS. A setup
-failure, such as another process holding `<data-dir>/dfs_gc/LOCK`, logs an
-error and disables only DFS GC. A panic still exits the whole process through
-the global panic hook, so its parsing paths must return errors instead.
-Deletion requires `dfs-gc.delete = true`. See
+failure logs an error and disables only DFS GC. A panic still exits the whole
+process through the global panic hook, so its parsing paths must return errors
+instead.
+
+Candidate history is kept only in memory, so nothing but the deployment makes
+GC single-instance, and a restart times every object again. This is safe
+because each process observes a full grace period on its own and a move is
+idempotent. GC never deletes an SST outright: with `dfs-gc.delete = true` it
+copies the object to the recycle path and then conditionally deletes the
+original. [`restore_recycled`](src/dfs_gc/recycle.rs) is the inverse and
+backs `cse-ctl dfs-gc-restore`. See
 [DFS GC](../../doc/features/dfsgc_worker.md).
 
 ## Replication Worker (CDC)

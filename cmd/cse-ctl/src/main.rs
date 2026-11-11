@@ -22,6 +22,7 @@ mod check_table;
 mod columnar;
 mod common;
 mod dfsgc;
+mod dfsgc_restore;
 mod encryption;
 mod fts;
 mod http;
@@ -60,6 +61,7 @@ use crate::{
     check_table::{CheckTableArgs, execute_check_table},
     columnar::{ShowColumnarArgs, execute_show_columnar},
     dfsgc::{DfsGcArgs, execute_dfsgc},
+    dfsgc_restore::{DfsGcRestoreArgs, execute_dfsgc_restore},
     fts::{ShowFtsArgs, execute_show_fts},
     http::HttpArgs,
     materialize_config::{MaterializeConfigArgs, execute_materialize_config},
@@ -90,6 +92,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
         DfsGc(dfsgc_arg) => {
             execute_dfsgc(dfsgc_arg);
+        }
+        DfsGcRestore(args) => {
+            execute_dfsgc_restore(args);
         }
         PackedBackupDumper(args) => {
             if let Err(err) = execute_packed_backup_dumper(args) {
@@ -247,6 +252,9 @@ pub enum Commands {
     PackedBackupDumper(PackedBackupDumperArgs),
     /// Scan and mark the unused DFS files as deleted.
     DfsGc(DfsGcArgs),
+    /// Copy the SSTs that DFS GC moved to the recycle path back to their
+    /// original keys.
+    DfsGcRestore(DfsGcRestoreArgs),
     /// Unsafely recover the cluster by directly modifying the data on the raft
     /// engine.
     UnsafeRecover(UnsafeRecoverArgs),

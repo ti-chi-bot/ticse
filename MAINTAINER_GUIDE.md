@@ -964,8 +964,10 @@ Design rationale:
 
 DFS GC lives in `cloud_worker::dfs_gc` and runs on a dedicated thread of the
 TiBR worker when `[dfs-gc] enabled` is set. It combines the Store roots from the existing `/kvengine/files` endpoint with
-retained packed-backup roots. Candidate history is committed only after a complete scan;
-conditional deletion requires repeated absence and a multi-day grace period.
+retained packed-backup roots. Candidate history lives only in memory and advances only
+after a complete scan. An SST that stayed unreferenced for a multi-day grace period is
+moved to the `gc_deleted/` recycle path, where a bucket lifecycle rule deletes it; until
+then `cse-ctl dfs-gc-restore` can put it back.
 Temporary worker tasks are covered by that operational grace assumption, not a
 new discovery or reference-reporting protocol. See
 [DFS GC worker](doc/features/dfsgc_worker.md) for configuration, migration limits,
