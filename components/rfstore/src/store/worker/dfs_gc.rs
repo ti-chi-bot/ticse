@@ -22,9 +22,13 @@ use crate::{Result, store::peer_storage::load_engine_meta_from_wb};
 /// Collects durable DFS roots for the existing Store file-list endpoint.
 ///
 /// Current applied files and pending apply files protect the online engine.
-/// Persisted metadata also covers prepare work that has not started. Any
-/// incomplete scan fails the request; the caller must not use partial roots
-/// for deletion.
+/// Persisted metadata also covers prepare work that has not started. A read
+/// error fails the request; the caller must not use partial roots for
+/// deletion.
+///
+/// The scan is not atomic: a peer created while it runs may be missing from
+/// this response. The caller tolerates that because a file reported by any
+/// later round loses its unreferenced history.
 ///
 /// TODO: After raft-group backup lands, also retain the active export state's
 /// initial snapshot files and `dependency_objects`, and the file references in
@@ -45,9 +49,11 @@ pub fn collect_dfs_gc_file_ids(
         for (key, value) in raft.get_peer_all_states(peer_id, false) {
             wb.set_state(peer_id, region_id, 0, &key, &value);
         }
-        let meta = load_engine_meta_from_wb(&wb, raft.get_engine_id(), peer_id).ok_or_else(
-            || -> crate::Error { box_err!("missing DFS GC metadata for peer {}", peer_id) },
-        )?;
+        // A peer without persisted engine meta holds no files: it is not
+        // initialized yet, or it was destroyed after the peer map was read.
+        let Some(meta) = load_engine_meta_from_wb(&wb, raft.get_engine_id(), peer_id) else {
+            continue;
+        };
         if meta.id != region_id {
             return Err(box_err!("mismatched DFS GC metadata for peer {}", peer_id));
         }
@@ -60,9 +66,6 @@ pub fn collect_dfs_gc_file_ids(
         let files = roots.entry(id).or_default();
         files.extend(shard.get_unapplied_pending_files());
         files.extend(shard.get_all_files());
-    }
-    if peers != raft.get_region_peer_map() {
-        return Err(box_err!("peer set changed while collecting DFS GC roots"));
     }
     roots
         .entry(0)
@@ -122,5 +125,18 @@ mod tests {
         for file in [41, 44] {
             assert!(files.contains(&file), "missing protected file {}", file);
         }
+    }
+
+    #[test]
+    fn test_collect_skips_peer_without_persisted_meta() {
+        let (engines, _dir) = new_test_engines();
+        // Clear the engine meta, as for a peer that is not initialized yet or
+        // was destroyed during the scan.
+        let mut wb = rfengine::WriteBatch::new();
+        wb.set_state(1, 1, 0, rfengine::KV_ENGINE_META_KEY, &[]);
+        engines.raft.write(wb).unwrap();
+        assert!(load_engine_meta(&engines.raft, 1, 1).is_none());
+
+        collect_dfs_gc_file_ids(&engines.raft, &engines.kv).unwrap();
     }
 }

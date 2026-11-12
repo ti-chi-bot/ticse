@@ -20,6 +20,10 @@
 //! GC never deletes an SST outright. It moves the object to the recycle path
 //! `<prefix>/gc_deleted/`, where a bucket lifecycle rule expires it later.
 //! Until then [`restore_recycled`] can put it back.
+//!
+//! TODO: The recycle path is a transitional safeguard. Once root collection
+//! has been validated in production, delete eligible objects directly under
+//! the same eligibility rules.
 
 mod metrics;
 mod recycle;

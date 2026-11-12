@@ -1334,8 +1334,10 @@ GC worker behavior.
 DFS GC roots.
 - [`collect_dfs_gc_file_ids`](src/store/worker/dfs_gc.rs) backs
   `/kvengine/files` for the cluster DFS GC: current, pending-apply, and
-  persisted-metadata files, plus the blacklist. Any incomplete scan fails the
-  request instead of returning partial roots.
+  persisted-metadata files, plus the blacklist. A read error fails the request
+  instead of returning partial roots. The scan is not atomic across peers; the
+  GC tolerates a peer created mid-scan because a file reported by any later
+  round loses its unreferenced history.
 
 IA GC behavior.
 - When IA is enabled, `IaGcRunner` removes expired IA metadata.
