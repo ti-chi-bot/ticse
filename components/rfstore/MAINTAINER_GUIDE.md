@@ -1334,8 +1334,9 @@ GC worker behavior.
 DFS GC roots.
 - [`collect_dfs_gc_file_ids`](src/store/worker/dfs_gc.rs) backs
   `/kvengine/files` for the cluster DFS GC: current, pending-apply, and
-  persisted-metadata files, plus the blacklist. A read error fails the request
-  instead of returning partial roots. The scan is not atomic across peers; the
+  persisted-metadata files, plus the blacklist. A peer whose metadata cannot be
+  read fails the request instead of returning partial roots. The scan is not
+  atomic across peers; the
   GC tolerates a peer created mid-scan because a file reported by any later
   round loses its unreferenced history.
 

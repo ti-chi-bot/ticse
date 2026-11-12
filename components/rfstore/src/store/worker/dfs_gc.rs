@@ -22,9 +22,9 @@ use crate::{Result, store::peer_storage::load_engine_meta_from_wb};
 /// Collects durable DFS roots for the existing Store file-list endpoint.
 ///
 /// Current applied files and pending apply files protect the online engine.
-/// Persisted metadata also covers prepare work that has not started. A read
-/// error fails the request; the caller must not use partial roots for
-/// deletion.
+/// Persisted metadata also covers prepare work that has not started. A peer
+/// whose metadata cannot be read fails the request; the caller must not use
+/// partial roots for deletion.
 ///
 /// The scan is not atomic: a peer created while it runs may be missing from
 /// this response. The caller tolerates that because a file reported by any
@@ -49,11 +49,9 @@ pub fn collect_dfs_gc_file_ids(
         for (key, value) in raft.get_peer_all_states(peer_id, false) {
             wb.set_state(peer_id, region_id, 0, &key, &value);
         }
-        // A peer without persisted engine meta holds no files: it is not
-        // initialized yet, or it was destroyed after the peer map was read.
-        let Some(meta) = load_engine_meta_from_wb(&wb, raft.get_engine_id(), peer_id) else {
-            continue;
-        };
+        let meta = load_engine_meta_from_wb(&wb, raft.get_engine_id(), peer_id).ok_or_else(
+            || -> crate::Error { box_err!("missing DFS GC metadata for peer {}", peer_id) },
+        )?;
         if meta.id != region_id {
             return Err(box_err!("mismatched DFS GC metadata for peer {}", peer_id));
         }
@@ -128,15 +126,13 @@ mod tests {
     }
 
     #[test]
-    fn test_collect_skips_peer_without_persisted_meta() {
+    fn test_collect_fails_on_peer_without_persisted_meta() {
         let (engines, _dir) = new_test_engines();
-        // Clear the engine meta, as for a peer that is not initialized yet or
-        // was destroyed during the scan.
         let mut wb = rfengine::WriteBatch::new();
         wb.set_state(1, 1, 0, rfengine::KV_ENGINE_META_KEY, &[]);
         engines.raft.write(wb).unwrap();
         assert!(load_engine_meta(&engines.raft, 1, 1).is_none());
 
-        collect_dfs_gc_file_ids(&engines.raft, &engines.kv).unwrap();
+        collect_dfs_gc_file_ids(&engines.raft, &engines.kv).unwrap_err();
     }
 }

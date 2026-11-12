@@ -161,6 +161,10 @@ struct Worker {
     bucket: String,
     state: State,
     backups: RetainedRootCollector,
+    /// Set once a referenced SST was found only in the recycle path. Root
+    /// collection missed a file in use, so no candidate can be trusted: every
+    /// later round fails until the worker restarts.
+    halted: bool,
 }
 
 impl Worker {
@@ -182,6 +186,7 @@ impl Worker {
             bucket,
             state: State::default(),
             backups: RetainedRootCollector::default(),
+            halted: false,
         })
     }
 
@@ -239,6 +244,12 @@ impl Worker {
     /// history advances only after every root source and the complete
     /// inventory succeeded.
     async fn round(&mut self) -> std::result::Result<RoundSummary, (Stage, anyhow::Error)> {
+        if self.halted {
+            return Err((
+                Stage::RecycledInUse,
+                anyhow!("DFS GC is halted; restart the worker after the investigation"),
+            ));
+        }
         let started = Utc::now();
         self.check_due(started).map_err(|e| (Stage::NotDue, e))?;
         let mut summary = RoundSummary::default();
@@ -293,9 +304,13 @@ impl Worker {
             .await
             .map_err(|e| (Stage::Listing, e))?;
         if let Some(key) = lost {
+            self.halted = true;
             return Err((
                 Stage::RecycledInUse,
-                anyhow!("referenced SST {key} exists only in the recycle path; restore it"),
+                anyhow!(
+                    "referenced SST {key} exists only in the recycle path; DFS GC is halted, \
+                     restore it and restart the worker"
+                ),
             ));
         }
         let ready = self
@@ -589,8 +604,8 @@ enum Stage {
     BackupRoots,
     Listing,
     TopologyChanged,
-    /// A referenced SST exists only in the recycle path. This needs an
-    /// operator: restore the recycled objects before GC can continue.
+    /// A referenced SST exists only in the recycle path. GC halts and needs
+    /// an operator: restore the recycled objects, then restart the worker.
     RecycledInUse,
 }
 

@@ -296,6 +296,7 @@ fn worker(dfs: Arc<TestDfs>, store: Store, change_topology: bool) -> Worker {
             candidates,
         },
         backups: RetainedRootCollector::default(),
+        halted: false,
     }
 }
 
@@ -473,11 +474,12 @@ async fn test_shadow_round_records_candidates_without_moving() {
 }
 
 #[tokio::test]
-async fn test_referenced_sst_left_only_in_recycle_path_stops_the_round() {
+async fn test_referenced_sst_left_only_in_recycle_path_halts_gc_until_restart() {
     let (store, _server) = root_server(StatusCode::OK, true, &[12]).await;
     let dfs = Arc::new(TestDfs::default());
     let dead = object(&dfs, 11);
     dfs.objects.lock().unwrap().push(dead.clone());
+    let mut restarted = worker(dfs.clone(), store.clone(), false);
     let mut worker = worker(dfs.clone(), store, false);
 
     // Store roots reference 12, but only its recycled copy exists.
@@ -488,9 +490,13 @@ async fn test_referenced_sst_left_only_in_recycle_path_stops_the_round() {
     assert!(dfs.deletes.lock().unwrap().is_empty());
     assert_eq!(format!("{:?}", worker.state), before);
 
-    // Once the original is back, the leftover copy is harmless.
+    // Restoring the original does not resume this worker.
     dfs.objects.lock().unwrap().push(object(&dfs, 12));
-    worker.round().await.unwrap();
+    assert_eq!(worker.round().await.unwrap_err().0, Stage::RecycledInUse);
+    assert!(dfs.deletes.lock().unwrap().is_empty());
+
+    // A restarted worker runs again; the leftover copy is harmless.
+    restarted.round().await.unwrap();
     assert_eq!(*dfs.deletes.lock().unwrap(), vec![(dead.key, dead.etag)]);
 }
 
