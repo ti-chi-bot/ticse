@@ -59,7 +59,7 @@ const READY_SAMPLE_SIZE: usize = 20;
 
 /// `[dfs-gc]`: DFS GC switches and round timing. Restart-only.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+#[serde(default, rename_all = "kebab-case")]
 pub struct DfsGcConfig {
     /// Run DFS GC in this process. Enable it only in the namespace's single
     /// TiBR worker.
