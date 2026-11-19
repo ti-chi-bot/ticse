@@ -48880,7 +48880,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "SST bytes and objects moved to the recycle path by DFS GC",
+          "description": "SST bytes and objects removed from their original keys: moved to the recycle path, or deleted in delete mode",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -48992,7 +48992,7 @@
           "thresholds": [],
           "timeFrom": null,
           "timeShift": null,
-          "title": "DFS GC Moved to Recycle Path",
+          "title": "DFS GC Reclaimed",
           "tooltip": {
             "msResolution": true,
             "shared": true,
@@ -49038,7 +49038,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "Moves not completed, by the failed step: copy or delete. A failed delete stops the moves of that round",
+          "description": "SSTs that DFS GC failed to move or delete, by the failed step: copy or delete. A failed delete stops the round",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -49125,7 +49125,7 @@
           "thresholds": [],
           "timeFrom": null,
           "timeShift": null,
-          "title": "DFS GC Move Failures",
+          "title": "DFS GC Reclaim Failures",
           "tooltip": {
             "msResolution": true,
             "shared": true,
@@ -49171,7 +49171,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "Root inventory of the last completed round, and whether DFS GC runs with moves enabled",
+          "description": "Root inventory of the last completed round, and the mode DFS GC runs in: dryrun, move or delete",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -49271,15 +49271,15 @@
             },
             {
               "datasource": "${DS_TEST-CLUSTER}",
-              "expr": "sum((\n    tikv_worker_dfs_gc_enabled\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${worker_instance:regex}\"}\n    \n)) by (instance, delete) ",
+              "expr": "sum((\n    tikv_worker_dfs_gc_enabled\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${worker_instance:regex}\"}\n    \n)) by (instance, mode) ",
               "format": "time_series",
               "hide": false,
               "instant": false,
               "interval": "",
               "intervalFactor": 1,
-              "legendFormat": "enabled-{{instance}}-delete-{{delete}}",
+              "legendFormat": "enabled-{{instance}}-{{mode}}",
               "metric": "",
-              "query": "sum((\n    tikv_worker_dfs_gc_enabled\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${worker_instance:regex}\"}\n    \n)) by (instance, delete) ",
+              "query": "sum((\n    tikv_worker_dfs_gc_enabled\n    {k8s_cluster=\"$k8s_cluster\",tidb_cluster=\"$tidb_cluster\",instance=~\"${worker_instance:regex}\"}\n    \n)) by (instance, mode) ",
               "refId": "",
               "step": 10,
               "target": ""

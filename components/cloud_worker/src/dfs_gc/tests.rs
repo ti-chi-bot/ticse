@@ -273,7 +273,7 @@ fn worker(dfs: Arc<TestDfs>, store: Store, change_topology: bool) -> Worker {
         .collect();
     Worker {
         config: DfsGcConfig {
-            delete: true,
+            mode: DfsGcMode::Move,
             ..Default::default()
         },
         pd: Arc::new(TestPd {
@@ -445,12 +445,36 @@ async fn test_rewritten_object_starts_a_new_grace_period() {
 }
 
 #[tokio::test]
-async fn test_shadow_round_records_candidates_without_moving() {
+async fn test_delete_mode_removes_the_sst_without_a_recycled_copy() {
+    let (store, _server) = root_server(StatusCode::OK, true, &[12]).await;
+    let dfs = Arc::new(TestDfs::default());
+    let dead = object(&dfs, 11);
+    let live = object(&dfs, 12);
+    *dfs.objects.lock().unwrap() = vec![dead.clone(), live.clone()];
+    let mut worker = worker(dfs.clone(), store, false);
+    worker.config.mode = DfsGcMode::Delete;
+
+    let summary = worker.round().await.unwrap();
+
+    assert!(dfs.copies.lock().unwrap().is_empty());
+    assert_eq!(*dfs.deletes.lock().unwrap(), vec![dead.key]);
+    assert_eq!(dfs.keys(), vec![live.key]);
+    assert_eq!(
+        summary.deleted,
+        Usage {
+            objects: 1,
+            bytes: 50
+        }
+    );
+}
+
+#[tokio::test]
+async fn test_dryrun_round_records_candidates_without_moving() {
     let (store, _server) = root_server(StatusCode::OK, true, &[]).await;
     let dfs = Arc::new(TestDfs::default());
     dfs.objects.lock().unwrap().push(object(&dfs, 11));
     let mut worker = worker(dfs.clone(), store, false);
-    worker.config.delete = false;
+    worker.config.mode = DfsGcMode::Dryrun;
     let before = worker.state.last_completed_at;
     worker.round().await.unwrap();
     assert!(dfs.copies.lock().unwrap().is_empty());
@@ -556,10 +580,24 @@ fn test_recycle_key_keeps_the_original_location() {
 }
 
 #[test]
+fn test_mode_names_in_config() {
+    for (name, mode) in [
+        ("dryrun", DfsGcMode::Dryrun),
+        ("move", DfsGcMode::Move),
+        ("delete", DfsGcMode::Delete),
+    ] {
+        let config: DfsGcConfig = toml::from_str(&format!("mode = '{name}'")).unwrap();
+        assert_eq!(config.mode, mode);
+        assert_eq!(mode.as_str(), name);
+    }
+    toml::from_str::<DfsGcConfig>("mode = 'purge'").unwrap_err();
+}
+
+#[test]
 fn test_enabled_config_requires_explicit_prefix_and_multi_day_grace() {
     let mut config: crate::Config =
         toml::from_str("[dfs]\nprefix = 'cluster'\n[dfs-gc]\nenabled = true\n").unwrap();
-    assert!(!config.dfs_gc.delete);
+    assert_eq!(config.dfs_gc.mode, DfsGcMode::Dryrun);
     config.validate().unwrap();
     for prefix in ["", "/"] {
         config.dfs.prefix = prefix.into();

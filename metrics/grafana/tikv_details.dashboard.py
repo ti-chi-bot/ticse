@@ -8555,9 +8555,9 @@ def CloudWorkerDfsGc() -> RowPanel:
     layout.row(
         [
             graph_panel(
-                title="DFS GC Moved to Recycle Path",
-                description="SST bytes and objects moved to the recycle path by "
-                "DFS GC",
+                title="DFS GC Reclaimed",
+                description="SST bytes and objects removed from their original "
+                "keys: moved to the recycle path, or deleted in delete mode",
                 yaxes=yaxes(left_format=UNITS.BYTES_IEC, right_format=UNITS.SHORT),
                 series_overrides=[series_override("objects", yaxis=2)],
                 targets=[
@@ -8582,9 +8582,9 @@ def CloudWorkerDfsGc() -> RowPanel:
                 ],
             ),
             graph_panel(
-                title="DFS GC Move Failures",
-                description="Moves not completed, by the failed step: copy or "
-                "delete. A failed delete stops the moves of that round",
+                title="DFS GC Reclaim Failures",
+                description="SSTs that DFS GC failed to move or delete, by the "
+                "failed step: copy or delete. A failed delete stops the round",
                 yaxes=yaxes(left_format=UNITS.SHORT),
                 targets=[
                     target(
@@ -8600,8 +8600,8 @@ def CloudWorkerDfsGc() -> RowPanel:
             ),
             graph_panel(
                 title="DFS GC Roots",
-                description="Root inventory of the last completed round, and whether "
-                "DFS GC runs with moves enabled",
+                description="Root inventory of the last completed round, and the "
+                "mode DFS GC runs in: dryrun, move or delete",
                 yaxes=yaxes(left_format=UNITS.SHORT),
                 targets=[
                     target(
@@ -8626,10 +8626,10 @@ def CloudWorkerDfsGc() -> RowPanel:
                         expr=expr_sum(
                             "tikv_worker_dfs_gc_enabled",
                             label_selectors=selectors,
-                            by_labels=["instance", "delete"],
+                            by_labels=["instance", "mode"],
                             skip_default_instance=True,
                         ),
-                        legend_format="enabled-{{instance}}-delete-{{delete}}",
+                        legend_format="enabled-{{instance}}-{{mode}}",
                     ),
                 ],
             ),

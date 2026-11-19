@@ -21,8 +21,8 @@ use prometheus::*;
 lazy_static! {
     pub static ref DFS_GC_ENABLED: IntGaugeVec = register_int_gauge_vec!(
         "tikv_worker_dfs_gc_enabled",
-        "1 when DFS GC runs in this process; `delete` tells moving objects from audit-only",
-        &["delete"]
+        "1 when DFS GC runs in this process, labeled by its mode: dryrun, move or delete",
+        &["mode"]
     )
     .unwrap();
     pub static ref DFS_GC_ROUND_COUNTER: IntCounterVec = register_int_counter_vec!(
@@ -79,17 +79,17 @@ lazy_static! {
     .unwrap();
     pub static ref DFS_GC_DELETED_OBJECTS: IntCounter = register_int_counter!(
         "tikv_worker_dfs_gc_deleted_objects_total",
-        "SST objects moved to the recycle path by DFS GC"
+        "SST objects removed from their original keys by DFS GC: moved to the recycle path, or deleted in delete mode"
     )
     .unwrap();
     pub static ref DFS_GC_DELETED_BYTES: IntCounter = register_int_counter!(
         "tikv_worker_dfs_gc_deleted_bytes_total",
-        "Bytes of SST objects moved to the recycle path by DFS GC"
+        "Bytes of the SST objects counted by tikv_worker_dfs_gc_deleted_objects_total"
     )
     .unwrap();
     pub static ref DFS_GC_DELETE_FAILURES: IntCounterVec = register_int_counter_vec!(
         "tikv_worker_dfs_gc_delete_failures_total",
-        "DFS GC moves not completed, by the failed step: `copy` or `delete`",
+        "SST objects DFS GC failed to move or delete, by the failed step: `copy` or `delete`",
         &["reason"]
     )
     .unwrap();

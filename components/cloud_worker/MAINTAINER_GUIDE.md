@@ -1569,10 +1569,11 @@ instead.
 Candidate history is kept only in memory, so nothing but the deployment makes
 GC single-instance, and a restart times every object again. This is safe
 because each process observes a full grace period on its own and a move is
-idempotent. GC never deletes an SST outright: with `dfs-gc.delete = true` it
-copies the object to the recycle path and then deletes the original.
-Lightweight backups are not roots, so GC also runs while they are taken. [`restore_recycled`](src/dfs_gc/recycle.rs) is the inverse and
-backs `cse-ctl dfs-gc-restore`. See
+idempotent. `dfs-gc.mode` is `dryrun` by default. In `move` mode GC copies an
+eligible SST to the recycle path and then deletes the original;
+[`restore_recycled`](src/dfs_gc/recycle.rs) is the inverse and backs
+`cse-ctl dfs-gc-restore`. In `delete` mode GC deletes the SST without a copy.
+Lightweight backups are not roots, so GC also runs while they are taken. See
 [DFS GC](../../doc/features/dfsgc_worker.md).
 
 ## Replication Worker (CDC)

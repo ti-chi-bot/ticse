@@ -17,13 +17,12 @@
 //! The loop runs on a dedicated thread of the TiBR worker process when
 //! `[dfs-gc] enabled` is set. Every other worker deployment leaves it disabled.
 //!
-//! GC never deletes an SST outright. It moves the object to the recycle path
-//! `<prefix>/gc_deleted/`, where a bucket lifecycle rule expires it later.
-//! Until then [`restore_recycled`] can put it back.
-//!
-//! TODO: The recycle path is a transitional safeguard. Once root collection
-//! has been validated in production, delete eligible objects directly under
-//! the same eligibility rules.
+//! [`DfsGcMode`] selects what happens to an SST that stayed unreferenced for
+//! the grace period. `move` puts it in the recycle path `<prefix>/gc_deleted/`,
+//! where a bucket lifecycle rule expires it later; until then
+//! [`restore_recycled`] can put it back. `delete` removes it for good under
+//! the same eligibility rules, for use once root collection has been validated
+//! in production.
 
 mod metrics;
 mod recycle;
@@ -61,6 +60,29 @@ use crate::worker_limiter::WorkerLifecycle;
 /// history is not persisted, so the log is where an audit finds them.
 const READY_SAMPLE_SIZE: usize = 20;
 
+/// What DFS GC does with an SST that stayed unreferenced for the grace period.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DfsGcMode {
+    /// Only record candidates.
+    #[default]
+    Dryrun,
+    /// Copy the SST to the recycle path, then delete the original.
+    Move,
+    /// Delete the SST. Nothing can restore it.
+    Delete,
+}
+
+impl DfsGcMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            DfsGcMode::Dryrun => "dryrun",
+            DfsGcMode::Move => "move",
+            DfsGcMode::Delete => "delete",
+        }
+    }
+}
+
 /// `[dfs-gc]`: DFS GC switches and round timing. Restart-only.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default, rename_all = "kebab-case")]
@@ -70,18 +92,16 @@ pub struct DfsGcConfig {
     pub enabled: bool,
     /// Minimum delay between the end of one round and the start of the next.
     pub round_interval: ReadableDuration,
-    /// How long an object must stay unreferenced before it is moved to the
-    /// recycle path.
+    /// How long an object must stay unreferenced before it is reclaimed.
     pub zero_ref_grace: ReadableDuration,
     /// Objects modified more recently than this are never candidates.
     pub min_object_age: ReadableDuration,
-    /// Upper bound of one round, including moves.
+    /// Upper bound of one round, including moves and deletes.
     pub round_timeout: ReadableDuration,
-    /// Concurrent Store root requests, manifest reads, and moves.
+    /// Concurrent Store root requests, manifest reads, and moves or deletes.
     pub concurrency: usize,
-    /// Move eligible objects to the recycle path, which removes them from
-    /// their original keys. Otherwise only record candidates.
-    pub delete: bool,
+    /// What to do with eligible objects.
+    pub mode: DfsGcMode,
 }
 
 impl Default for DfsGcConfig {
@@ -93,7 +113,7 @@ impl Default for DfsGcConfig {
             min_object_age: ReadableDuration::hours(1),
             round_timeout: ReadableDuration::minutes(30),
             concurrency: 16,
-            delete: false,
+            mode: DfsGcMode::Dryrun,
         }
     }
 }
@@ -177,7 +197,7 @@ impl Worker {
             !bucket.is_empty() && !dfs.get_prefix().trim_matches('/').is_empty(),
             "DFS GC requires an explicit bucket and nonempty cluster prefix"
         );
-        info!("DFS GC started"; "delete" => config.delete);
+        info!("DFS GC started"; "mode" => config.mode.as_str());
         Ok(Self {
             config,
             pd,
@@ -206,12 +226,12 @@ impl Worker {
             }
         };
         DFS_GC_ENABLED
-            .with_label_values(&[if self.config.delete { "true" } else { "false" }])
+            .with_label_values(&[self.config.mode.as_str()])
             .set(1);
         while lifecycle.is_accepting() {
             let timeout = self.config.round_timeout.0;
             // A timed-out round is dropped before it advances history or,
-            // after that, part way through its moves; both are safe to retry.
+            // after that, part way through reclaiming; both are safe to retry.
             let result = match runtime.block_on(tokio::time::timeout(timeout, self.round())) {
                 Ok(Ok(summary)) => {
                     summary.publish();
@@ -219,7 +239,7 @@ impl Worker {
                         DFS_GC_LAST_SUCCESS_TIMESTAMP.set(Utc::now().timestamp());
                         "success"
                     } else {
-                        error!("DFS GC moves failed; candidates retained for the next round";
+                        error!("DFS GC reclaim failed; candidates retained for the next round";
                             "failed" => summary.delete_errors);
                         "delete_failed"
                     }
@@ -310,11 +330,11 @@ impl Worker {
         summary.record_candidates(&self.state, &ready, started);
         observe_phase("candidates", &mut phase);
 
-        if self.config.delete {
-            self.recycle(&ready, &mut summary).await;
+        if self.config.mode != DfsGcMode::Dryrun {
+            self.reclaim(&ready, &mut summary).await;
             observe_phase("delete", &mut phase);
         }
-        info!("DFS GC round complete"; "summary" => ?summary, "shadow" => !self.config.delete,
+        info!("DFS GC round complete"; "summary" => ?summary, "mode" => self.config.mode.as_str(),
             "ready_sample" => ?&ready[..ready.len().min(READY_SAMPLE_SIZE)]);
         Ok(summary)
     }
@@ -479,55 +499,74 @@ impl Worker {
         Ok(ready)
     }
 
-    /// Moves eligible candidates to the recycle path. An object whose move
+    /// Removes eligible candidates from their original keys: moved to the
+    /// recycle path in `move` mode, deleted in `delete` mode. An object that
     /// fails keeps its original and remains a candidate for a later round; a
     /// copy left in the recycle path expires on its own.
-    async fn recycle(&self, ready: &[String], summary: &mut RoundSummary) {
+    async fn reclaim(&self, ready: &[String], summary: &mut RoundSummary) {
         let candidates = &self.state.candidates;
-        let mut moves = stream::iter(ready)
+        let mut outcomes = stream::iter(ready)
             .map(|key| async move {
                 (
                     key,
                     candidates[key].object.size,
-                    self.move_to_recycle(key).await,
+                    self.reclaim_object(key).await,
                 )
             })
             .buffer_unordered(self.config.concurrency);
-        while let Some((key, size, moved)) = moves.next().await {
-            match moved {
-                Moved::Recycled => {
+        while let Some((key, size, outcome)) = outcomes.next().await {
+            match outcome {
+                Reclaim::Removed => {
                     summary.deleted.add(size);
                     DFS_GC_DELETED_OBJECTS.inc();
                     DFS_GC_DELETED_BYTES.inc_by(size);
                 }
-                Moved::Gone => {}
-                Moved::CopyFailed(err) => {
+                Reclaim::Gone => {}
+                Reclaim::CopyFailed(err) => {
                     summary.delete_errors += 1;
                     DFS_GC_DELETE_FAILURES.with_label_values(&["copy"]).inc();
                     error!("DFS GC copy to the recycle path failed"; "key" => key, "error" => %err);
                 }
-                Moved::DeleteFailed(err) => {
+                Reclaim::DeleteFailed(err) => {
                     summary.delete_errors += 1;
                     DFS_GC_DELETE_FAILURES.with_label_values(&["delete"]).inc();
-                    error!("DFS GC delete failed after the copy; no more moves in this round";
+                    error!("DFS GC delete failed; nothing more is reclaimed in this round";
                         "key" => key, "error" => %err);
-                    // Copying on while originals cannot be deleted, as with a
-                    // role without `DeleteObject`, would only fill the recycle
-                    // path.
+                    // A delete that fails for one object, as with a role
+                    // without `DeleteObject`, fails for all of them. In `move`
+                    // mode, copying on would also fill the recycle path.
                     break;
                 }
             }
         }
     }
 
-    /// Copies one candidate to its recycle key, then deletes the original.
+    /// Removes one candidate from its original key. In `move` mode it is
+    /// copied to its recycle key first.
     ///
     /// The delete is unconditional. An object rewritten after it was listed is
-    /// removed as well; the copy made just before holds its content.
-    async fn move_to_recycle(&self, key: &str) -> Moved {
+    /// removed as well; in `move` mode the copy made just before holds its
+    /// content.
+    async fn reclaim_object(&self, key: &str) -> Reclaim {
+        if self.config.mode == DfsGcMode::Move {
+            if let Some(not_copied) = self.copy_to_recycle(key).await {
+                return not_copied;
+            }
+        }
+        match self.dfs.delete_object(key.to_owned(), key.to_owned()).await {
+            Ok(()) => Reclaim::Removed,
+            Err(err) => Reclaim::DeleteFailed(err),
+        }
+    }
+
+    /// Copies one candidate to its recycle key. Returns the outcome when no
+    /// copy was made.
+    async fn copy_to_recycle(&self, key: &str) -> Option<Reclaim> {
         let prefix = self.dfs.get_prefix();
         let Some(target) = recycle_key(&prefix, key) else {
-            return Moved::CopyFailed(dfs::Error::Other(format!("{key} is outside {prefix}")));
+            return Some(Reclaim::CopyFailed(dfs::Error::Other(format!(
+                "{key} is outside {prefix}"
+            ))));
         };
         // Drop the tags: a copy that kept the `deleted=true` tag of the old
         // DFS GC would expire by that tag's lifecycle rule instead of the
@@ -541,29 +580,25 @@ impl Worker {
                 None,
             )
             .await;
-        if let Err(err) = copied {
-            // A listed object can expire, or another GC process can move it,
-            // before this round reaches it.
-            return match self.dfs.exist(key.to_owned(), key.to_owned()).await {
-                Ok(false) => Moved::Gone,
-                _ => Moved::CopyFailed(err),
-            };
-        }
-        match self.dfs.delete_object(key.to_owned(), key.to_owned()).await {
-            Ok(()) => Moved::Recycled,
-            Err(err) => Moved::DeleteFailed(err),
-        }
+        let err = copied.err()?;
+        // A listed object can expire, or another GC process can move it,
+        // before this round reaches it.
+        Some(match self.dfs.exist(key.to_owned(), key.to_owned()).await {
+            Ok(false) => Reclaim::Gone,
+            _ => Reclaim::CopyFailed(err),
+        })
     }
 }
 
-/// What happened to one candidate that a round tried to move.
-enum Moved {
-    /// Copied to the recycle path and deleted at its original key.
-    Recycled,
+/// What happened to one candidate that a round tried to reclaim.
+enum Reclaim {
+    /// Deleted at its original key, after a copy to the recycle path in
+    /// `move` mode.
+    Removed,
     /// Disappeared after it was listed.
     Gone,
     CopyFailed(dfs::Error),
-    /// The copy succeeded, but the original is still in place.
+    /// The original is still in place. In `move` mode its copy was made.
     DeleteFailed(dfs::Error),
 }
 
@@ -643,7 +678,7 @@ struct RoundSummary {
     oldest_candidate_age_secs: i64,
     /// SSTs in the recycle path that the lifecycle rule has not expired yet.
     recycled: Usage,
-    /// Moved to the recycle path in this round.
+    /// Removed from their original keys in this round, by a move or a delete.
     deleted: Usage,
     delete_errors: u64,
 }

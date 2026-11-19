@@ -6,10 +6,16 @@ worker (`tikv-worker`) when `[dfs-gc] enabled` is set; every other worker
 deployment keeps it disabled. It shares that process's PD client, security
 manager, and DFS, and also its failure domain: a panic in DFS GC exits TiBR.
 
-DFS GC never deletes an SST outright. It moves an unreferenced SST to the
-recycle path `<prefix>/gc_deleted/`, and a bucket lifecycle rule on that path
-deletes it later. If a bug ever moves a file that is still in use, readers fail
-on the missing key while the data can still be restored.
+`dfs-gc.mode` selects what DFS GC does with an SST that stayed unreferenced for
+the grace period:
+
+- `dryrun` (the default) only records candidates.
+- `move` moves the SST to the recycle path `<prefix>/gc_deleted/`, and a bucket
+  lifecycle rule on that path deletes it later. If a bug ever moves a file that
+  is still in use, readers fail on the missing key while the data can still be
+  restored.
+- `delete` deletes the SST. Nothing can restore it, so use this mode only after
+  `move` has run long enough to trust root collection.
 
 The process reuses `/kvengine/files` on every TiKV store discovered through PD.
 That endpoint includes applied files, persisted shard metadata, pending apply
@@ -60,15 +66,16 @@ zero-ref-grace = "72h"
 min-object-age = "1h"
 round-timeout = "30m"
 concurrency = 16
-# Move eligible SSTs to the recycle path after reviewing the candidates.
-delete = false
+# "dryrun", "move" or "delete". Leave "dryrun" until the candidates are reviewed.
+mode = "dryrun"
 ```
 
 DFS credentials and TLS come from the same environment overrides as the worker.
 The bucket and cluster prefix must be explicit. Do not share a prefix among
-independent clusters. With `delete = false` the process only records candidates.
+independent clusters. With `mode = "dryrun"` the process only records
+candidates.
 
-Before setting `delete = true`:
+Before setting `mode = "move"`:
 
 - configure a lifecycle rule that expires objects under
   `<prefix>/gc_deleted/`. Its retention is the recovery window; start long
@@ -79,6 +86,11 @@ Before setting `delete = true`:
   `round_total{result="recycled_in_use"}`;
 - grant the worker `PutObject` and `DeleteObject` in addition to list and get;
 - rehearse the recovery below once.
+
+Before setting `mode = "delete"`, accept that the recycle path no longer
+protects anything: a file missing from the roots is lost, and a lightweight
+restore point older than `zero-ref-grace` cannot be restored. Objects already
+in the recycle path stay there until their lifecycle rule expires them.
 
 ## Monitoring
 
@@ -96,13 +108,13 @@ metrics. Gauges describe the last completed round; counters accumulate.
   `eligible`. These five states add up to every canonical SST. `recycled`
   counts the SSTs in the recycle path that have not expired yet.
 - `unreferenced_bytes{age}` and `oldest_candidate_age_seconds` show the backlog
-  by time since an object first lost all roots; with `delete = false` this is
-  the reclaimable amount.
+  by time since an object first lost all roots; in `dryrun` mode this is the
+  reclaimable amount.
 - `deleted_objects_total`, `deleted_bytes_total`, and
   `delete_failures_total{reason}` (the failed step, `copy` or `delete`) report
-  moves to the recycle path.
-- `roots{source}`, `stores`, and `enabled{delete}` describe the root inventory
-  and whether moves are on.
+  the SSTs removed from their original keys, by a move or a delete.
+- `roots{source}`, `stores`, and `enabled{mode}` describe the root inventory
+  and the mode.
 
 Metrics carry no per-file labels. Each round logs its summary and a sample of
 the ready candidates for spot checks.
@@ -130,7 +142,8 @@ period for every object. So does a gap of more than
 `3 * round-interval + 2 * round-timeout` (four hours by default, about one
 missed round) between complete rounds, because roots were unobserved in
 between. The process must therefore
-run longer than `zero-ref-grace` without a restart before anything is moved;
+run longer than `zero-ref-grace` without a restart before anything is moved or
+deleted;
 `oldest_candidate_age_seconds` shows how far it has come. Enable GC in one
 process per namespace. Nothing enforces that: overlapping processes are safe,
 since each observes a full grace period and a move is idempotent, but they
@@ -169,6 +182,10 @@ last listing of a round is deleted with that round; the copy made just before
 holds its content. Published SST identities must remain immutable; an old file
 cannot be made live again merely by copying or retagging the same key.
 
+In `delete` mode the copy is skipped: an eligible SST is deleted at its original
+key under the same eligibility rules. A failed delete stops the round in both
+modes.
+
 Every round also checks the recycle path. A referenced SST that is missing at
 its original key and present in the recycle path fails the round with
 `recycled_in_use` and halts GC: root collection missed a file in use, so no
@@ -189,8 +206,8 @@ GC never moves them.
 
 1. Disable the lifecycle rule on `<prefix>/gc_deleted/` first, so that nothing
    else expires.
-2. Stop further moves: set `delete = false` or `enabled = false` and restart the
-   worker.
+2. Stop further moves: set `mode = "dryrun"` or `enabled = false` and restart
+   the worker.
 3. Run `cse-ctl dfs-gc-restore --config <worker config>`. It copies every
    recycled SST whose original key is empty back to that key. Restoring more
    than necessary is safe: an unused object becomes a candidate again and waits
@@ -199,7 +216,7 @@ GC never moves them.
    the lifecycle rule.
 
 A wrong move is noticed only if something reads the file within the recycle
-retention.
+retention. An SST removed in `delete` mode cannot be recovered this way.
 
 ## Restoring an old restore point
 
@@ -207,5 +224,6 @@ A lightweight restore point needs the SSTs that were live at its time. GC moves
 an SST once it has been unreferenced for `zero-ref-grace`, so a restore to a
 point older than that can fail on a missing SST. Run the recovery above before
 such a restore: it puts every recycled SST back, and the ones nothing uses
-become candidates again. This works only while the recycled copies exist, that
-is, when the recycle retention is at least as long as the PITR retention.
+become candidates again. This works only in `move` mode and while the recycled
+copies exist, that is, when the recycle retention is at least as long as the
+PITR retention.
