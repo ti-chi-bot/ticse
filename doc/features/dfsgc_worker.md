@@ -21,6 +21,12 @@ protect rewritten shard snapshots. Every existing manifest is retained. Backup
 expiration remains the backup owner's responsibility. Parsed manifests are
 cached using their key, ETag, modification time and size.
 
+Lightweight backups (`backup/*.meta`) are not roots. Their SST references are
+only recoverable by replaying the WAL, which DFS GC does not do, so GC runs
+alongside them. A restore to an old point in time may therefore need an SST that
+GC has already moved; see
+[Restoring an old restore point](#restoring-an-old-restore-point).
+
 Raft-group backup is not covered yet. After it lands, Store roots must also
 include the active export state and the file references in committed Raft
 entries that recovery or export still replays, and backup roots must include
@@ -66,7 +72,9 @@ Before setting `delete = true`:
 
 - configure a lifecycle rule that expires objects under
   `<prefix>/gc_deleted/`. Its retention is the recovery window; start long
-  (30 days) and shorten it only after moves have proven safe;
+  (30 days) and shorten it only after moves have proven safe. Where old
+  lightweight restore points must stay usable, keep it at least as long as the
+  PITR retention;
 - alert on missing-SST read errors and on
   `round_total{result="recycled_in_use"}`;
 - grant the worker `PutObject` and `DeleteObject` in addition to list and get;
@@ -78,8 +86,8 @@ The `Cloud Worker - DFS GC` dashboard row plots the `tikv_worker_dfs_gc_*`
 metrics. Gauges describe the last completed round; counters accumulate.
 
 - `round_total{result}`: `success`, `delete_failed`, `timeout`, or the first
-  failed step (`not_due`, `store_roots`, `lightweight_backup`, `backup_roots`,
-  `listing`, `topology_changed`, `recycled_in_use`).
+  failed step (`not_due`, `store_roots`, `backup_roots`, `listing`,
+  `topology_changed`, `recycled_in_use`).
   `last_success_timestamp_seconds` and `round_duration_seconds{phase}` show
   progress and slow phases.
 - `objects{state}` and `bytes{state}` split canonical SSTs into `store_ref`
@@ -91,8 +99,8 @@ metrics. Gauges describe the last completed round; counters accumulate.
   by time since an object first lost all roots; with `delete = false` this is
   the reclaimable amount.
 - `deleted_objects_total`, `deleted_bytes_total`, and
-  `delete_failures_total{reason}` (`precondition` or `error`) report moves to
-  the recycle path.
+  `delete_failures_total{reason}` (the failed step, `copy` or `delete`) report
+  moves to the recycle path.
 - `roots{source}`, `stores`, and `enabled{delete}` describe the root inventory
   and whether moves are on.
 
@@ -141,40 +149,41 @@ Only canonical `<prefix>/<hash>/<16-hex-id>.sst` keys are candidates. Objects
 younger than `min-object-age` are ignored. An absent object must appear in at
 least two complete rounds, separated by at least `round-interval`, and remain
 unreferenced for `zero-ref-grace`. Becoming referenced again, disappearing from
-the listing, or changing ETag/modification time/size restarts its history.
+the listing, or changing modification time or size restarts its history.
 Failed rounds do not advance the history. There are no catch-up rounds after
 downtime.
 
 A move copies the object to `<prefix>/gc_deleted/<key without the prefix>` and
-then deletes the original with AWS S3's conditional `DeleteObject` and
-`If-Match`. There is no unconditional-delete fallback: when a delete fails after
-its copy, as on a provider without conditional delete, the round stops moving.
-A failed copy or a failed precondition keeps the original, which stays a
-candidate; a copy left in the recycle path expires on its own. An object that
-disappeared after it was listed is skipped. The copy drops the object's tags, so
-only the rule on the recycle path expires it, and its retention counts from the
-copy, not from the original object's creation. The
-ETag protects against content replacement, not resurrection of identical
-content. Published SST identities must remain immutable; an old file cannot be
-made live again merely by copying or retagging the same key.
+then deletes the original. Both steps are the plain copy and delete of the
+object store, so a move works the same way on every provider. A failed copy
+keeps the original, which stays a candidate. When a delete fails after its copy,
+as with a role without `DeleteObject`, the round stops moving; the copy left in
+the recycle path expires on its own. An object that disappeared after it was
+listed is skipped. The copy drops the object's tags, so only the rule on the
+recycle path expires it, and its retention counts from the copy, not from the
+original object's creation.
+
+The delete is unconditional. A key rewritten between two rounds starts a new
+grace period, because its modification time changes. A key rewritten after the
+last listing of a round is deleted with that round; the copy made just before
+holds its content. Published SST identities must remain immutable; an old file
+cannot be made live again merely by copying or retagging the same key.
 
 Every round also checks the recycle path. A referenced SST that is missing at
 its original key and present in the recycle path fails the round with
-`recycled_in_use`, and GC moves nothing until the object is restored. This
-catches a file that was missing from the roots when it was moved and is
-reported later. A file that the roots never report shows up only as read
-errors.
+`recycled_in_use` and halts GC: root collection missed a file in use, so no
+candidate can be trusted. Every later round fails with the same result until
+the object is restored and the worker is restarted. This catches a file that
+was missing from the roots when it was moved and is reported later. A file that
+the roots never report shows up only as read errors.
 
 Disable the old DFS GC tagging loop in a namespace before enabling moves; it
 does not read backup manifests. Keep the `deleted=true` lifecycle rule: other
 file types still rely on it.
 
-Legacy lightweight backup manifests currently block the round: their physical
-WAL can reference SSTs outside the packed manifest format. Keep the existing
-retention policy until those restore points have expired normally; DFS GC does
-not delete them or infer that they are expired. Archived packages, WAL, Raft
-segments, blobs, columnar files and vector/FTS files are outside this SST
-reclamation scope.
+Archived packages, lightweight backup manifests, WAL, Raft segments, blobs,
+columnar files and vector/FTS files are outside this SST reclamation scope; DFS
+GC never moves them.
 
 ## Recovering a wrongly moved SST
 
@@ -191,3 +200,12 @@ reclamation scope.
 
 A wrong move is noticed only if something reads the file within the recycle
 retention.
+
+## Restoring an old restore point
+
+A lightweight restore point needs the SSTs that were live at its time. GC moves
+an SST once it has been unreferenced for `zero-ref-grace`, so a restore to a
+point older than that can fail on a missing SST. Run the recovery above before
+such a restore: it puts every recycled SST back, and the ones nothing uses
+become candidates again. This works only while the recycled copies exist, that
+is, when the recycle retention is at least as long as the PITR retention.

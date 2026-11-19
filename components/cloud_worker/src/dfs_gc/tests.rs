@@ -53,21 +53,20 @@ impl PdClient for TestPd {
     }
 }
 
-/// A small object store: copies and conditional deletes change the listing.
+/// A small object store: copies and deletes change the listing.
 #[derive(Default)]
 struct TestDfs {
     objects: Mutex<Vec<ListObjectContent>>,
     /// `(source, target, tags written to the target)` of every copy request.
     /// `None` keeps the source's tags.
     copies: Mutex<Vec<(String, String, Option<String>)>>,
-    deletes: Mutex<Vec<(String, String)>>,
+    deletes: Mutex<Vec<String>>,
     fail_second_page: bool,
     fail_backup_listing: bool,
     fail_copy: bool,
     /// The source expires just before the copy reaches it.
     source_expires: bool,
     fail_delete: bool,
-    precondition_failed: bool,
 }
 
 impl TestDfs {
@@ -193,17 +192,13 @@ impl Dfs for TestDfs {
         Ok(())
     }
 
-    async fn delete_object_if_match(&self, key: String, etag: String) -> dfs::Result<bool> {
+    async fn delete_object(&self, key: String, _: String) -> dfs::Result<()> {
         if self.fail_delete {
-            return Err(dfs::Error::Other(
-                "conditional delete is unsupported".into(),
-            ));
+            return Err(dfs::Error::Other("delete is not permitted".into()));
         }
-        if !self.precondition_failed {
-            self.objects.lock().unwrap().retain(|o| o.key != key);
-        }
-        self.deletes.lock().unwrap().push((key, etag));
-        Ok(!self.precondition_failed)
+        self.objects.lock().unwrap().retain(|o| o.key != key);
+        self.deletes.lock().unwrap().push(key);
+        Ok(())
     }
 }
 
@@ -242,7 +237,6 @@ async fn root_server(status: StatusCode, complete: bool, roots: &[u64]) -> (Stor
 fn object(dfs: &TestDfs, id: u64) -> ListObjectContent {
     ListObjectContent {
         key: dfs.file_key(id, FileType::Sst),
-        etag: format!("\"etag-{id}\""),
         last_modified: (Utc::now() - chrono::Duration::days(10)).to_rfc3339(),
         size: 50,
         ..Default::default()
@@ -267,7 +261,6 @@ fn worker(dfs: Arc<TestDfs>, store: Store, change_topology: bool) -> Worker {
         .map(|object| {
             let candidate = state::Candidate {
                 object: Object {
-                    etag: object.etag.clone(),
                     modified: DateTime::parse_from_rfc3339(&object.last_modified)
                         .unwrap()
                         .into(),
@@ -372,7 +365,7 @@ async fn test_complete_round_moves_only_canonical_unreferenced_ssts() {
             Some(String::new())
         )]
     );
-    assert_eq!(*dfs.deletes.lock().unwrap(), vec![(dead.key, dead.etag)]);
+    assert_eq!(*dfs.deletes.lock().unwrap(), vec![dead.key]);
     let mut remaining = vec![live.key, foreign.key, copied.key, recycled.key];
     remaining.sort();
     assert_eq!(dfs.keys(), remaining);
@@ -433,29 +426,22 @@ async fn test_failed_delete_stops_copying_more_candidates() {
 }
 
 #[tokio::test]
-async fn test_precondition_failure_keeps_candidate_until_replacement_is_observed() {
+async fn test_rewritten_object_starts_a_new_grace_period() {
     let (store, _server) = root_server(StatusCode::OK, true, &[]).await;
-    let dfs = Arc::new(TestDfs {
-        precondition_failed: true,
-        ..Default::default()
-    });
+    let dfs = Arc::new(TestDfs::default());
     let dead = object(&dfs, 11);
     dfs.objects.lock().unwrap().push(dead.clone());
     let mut worker = worker(dfs.clone(), store, false);
-    worker.round().await.unwrap();
-    assert_eq!(dfs.deletes.lock().unwrap().len(), 1);
-    assert!(worker.state.candidates.contains_key(&dead.key));
 
-    // A later full round sees the replacement and starts its grace anew. The
-    // copy left in the recycle path does not disturb the round.
-    dfs.objects.lock().unwrap()[0].etag = "\"replacement\"".into();
-    worker.state.last_completed_at = Some(Utc::now() - chrono::Duration::hours(2));
+    // The key was written again after the candidate was recorded.
+    let rewritten = Utc::now() - chrono::Duration::days(1);
+    dfs.objects.lock().unwrap()[0].last_modified = rewritten.to_rfc3339();
     worker.round().await.unwrap();
-    assert_eq!(dfs.deletes.lock().unwrap().len(), 1);
-    assert_eq!(
-        worker.state.candidates[&dead.key].object.etag,
-        "\"replacement\""
-    );
+    assert!(dfs.copies.lock().unwrap().is_empty());
+    assert!(dfs.deletes.lock().unwrap().is_empty());
+    let candidate = &worker.state.candidates[&dead.key];
+    assert_eq!(candidate.object.modified, rewritten);
+    assert!(Utc::now() - candidate.first_zero_ref < chrono::Duration::minutes(1));
 }
 
 #[tokio::test]
@@ -497,7 +483,7 @@ async fn test_referenced_sst_left_only_in_recycle_path_halts_gc_until_restart() 
 
     // A restarted worker runs again; the leftover copy is harmless.
     restarted.round().await.unwrap();
-    assert_eq!(*dfs.deletes.lock().unwrap(), vec![(dead.key, dead.etag)]);
+    assert_eq!(*dfs.deletes.lock().unwrap(), vec![dead.key]);
 }
 
 #[tokio::test]
@@ -626,8 +612,5 @@ async fn test_round_summary_classifies_every_canonical_sst() {
     assert!(summary.oldest_candidate_age_secs >= 4 * 24 * 3600);
     assert_eq!(summary.recycled, usage(20));
     assert_eq!(summary.deleted, usage(50));
-    assert_eq!(
-        *dfs.deletes.lock().unwrap(),
-        vec![(eligible.key, eligible.etag)]
-    );
+    assert_eq!(*dfs.deletes.lock().unwrap(), vec![eligible.key]);
 }

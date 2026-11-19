@@ -89,7 +89,7 @@ lazy_static! {
     .unwrap();
     pub static ref DFS_GC_DELETE_FAILURES: IntCounterVec = register_int_counter_vec!(
         "tikv_worker_dfs_gc_delete_failures_total",
-        "DFS GC moves not completed; `precondition` retained a changed object",
+        "DFS GC moves not completed, by the failed step: `copy` or `delete`",
         &["reason"]
     )
     .unwrap();

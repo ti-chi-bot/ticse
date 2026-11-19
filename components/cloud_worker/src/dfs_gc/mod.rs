@@ -43,10 +43,10 @@ use chrono::{DateTime, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
 use kvengine::dfs::{self, DFSConfig, Dfs, FileType, Tagging, try_parse_sst_file_id};
 use kvproto::metapb::Store;
-use native_br::gc::{RetainedRootCollector, find_lightweight_backup};
+use native_br::gc::RetainedRootCollector;
 use pd_client::{PdClient, util::get_all_stores_except_tiflash_async};
 use security::SecurityManager;
-use slog_global::{error, info, warn};
+use slog_global::{error, info};
 use tikv_util::{config::ReadableDuration, sys::thread::StdThreadBuildWrapper};
 
 pub use self::recycle::{RestoreSummary, restore_recycled};
@@ -263,15 +263,6 @@ impl Worker {
         summary.store_file_ids = live.len();
         observe_phase("store_roots", &mut phase);
 
-        let lightweight = find_lightweight_backup(self.dfs.as_ref())
-            .await
-            .map_err(|e| (Stage::BackupRoots, e.into()))?;
-        if let Some(key) = lightweight {
-            return Err((
-                Stage::LightweightBackup,
-                anyhow!("retained lightweight backup {key} requires WAL-based root collection"),
-            ));
-        }
         let durable = self
             .backups
             .collect(
@@ -416,13 +407,7 @@ impl Worker {
                     summary.too_young.add(listed.size);
                     continue;
                 }
-                ensure!(
-                    !listed.etag.is_empty(),
-                    "DFS listing omitted ETag for {}",
-                    listed.key
-                );
                 let object = Object {
-                    etag: listed.etag,
                     modified,
                     size: listed.size,
                 };
@@ -501,11 +486,10 @@ impl Worker {
         let candidates = &self.state.candidates;
         let mut moves = stream::iter(ready)
             .map(|key| async move {
-                let object = &candidates[key].object;
                 (
                     key,
-                    object.size,
-                    self.move_to_recycle(key, &object.etag).await,
+                    candidates[key].object.size,
+                    self.move_to_recycle(key).await,
                 )
             })
             .buffer_unordered(self.config.concurrency);
@@ -516,36 +500,31 @@ impl Worker {
                     DFS_GC_DELETED_OBJECTS.inc();
                     DFS_GC_DELETED_BYTES.inc_by(size);
                 }
-                Moved::Changed => {
-                    summary.precondition_failures += 1;
-                    DFS_GC_DELETE_FAILURES
-                        .with_label_values(&["precondition"])
-                        .inc();
-                    warn!("DFS GC object changed; retained"; "key" => key);
-                }
                 Moved::Gone => {}
                 Moved::CopyFailed(err) => {
                     summary.delete_errors += 1;
-                    DFS_GC_DELETE_FAILURES.with_label_values(&["error"]).inc();
+                    DFS_GC_DELETE_FAILURES.with_label_values(&["copy"]).inc();
                     error!("DFS GC copy to the recycle path failed"; "key" => key, "error" => %err);
                 }
                 Moved::DeleteFailed(err) => {
                     summary.delete_errors += 1;
-                    DFS_GC_DELETE_FAILURES.with_label_values(&["error"]).inc();
+                    DFS_GC_DELETE_FAILURES.with_label_values(&["delete"]).inc();
                     error!("DFS GC delete failed after the copy; no more moves in this round";
                         "key" => key, "error" => %err);
-                    // Copying on while originals cannot be deleted, as on a
-                    // provider without conditional delete or a role without
-                    // `DeleteObject`, would only fill the recycle path.
+                    // Copying on while originals cannot be deleted, as with a
+                    // role without `DeleteObject`, would only fill the recycle
+                    // path.
                     break;
                 }
             }
         }
     }
 
-    /// Copies one candidate to its recycle key, then deletes the original
-    /// only if it is still the listed object.
-    async fn move_to_recycle(&self, key: &str, etag: &str) -> Moved {
+    /// Copies one candidate to its recycle key, then deletes the original.
+    ///
+    /// The delete is unconditional. An object rewritten after it was listed is
+    /// removed as well; the copy made just before holds its content.
+    async fn move_to_recycle(&self, key: &str) -> Moved {
         let prefix = self.dfs.get_prefix();
         let Some(target) = recycle_key(&prefix, key) else {
             return Moved::CopyFailed(dfs::Error::Other(format!("{key} is outside {prefix}")));
@@ -570,13 +549,8 @@ impl Worker {
                 _ => Moved::CopyFailed(err),
             };
         }
-        match self
-            .dfs
-            .delete_object_if_match(key.to_owned(), etag.to_owned())
-            .await
-        {
-            Ok(true) => Moved::Recycled,
-            Ok(false) => Moved::Changed,
+        match self.dfs.delete_object(key.to_owned(), key.to_owned()).await {
+            Ok(()) => Moved::Recycled,
             Err(err) => Moved::DeleteFailed(err),
         }
     }
@@ -586,8 +560,6 @@ impl Worker {
 enum Moved {
     /// Copied to the recycle path and deleted at its original key.
     Recycled,
-    /// Changed after it was listed, so the original was kept.
-    Changed,
     /// Disappeared after it was listed.
     Gone,
     CopyFailed(dfs::Error),
@@ -600,7 +572,6 @@ enum Moved {
 enum Stage {
     NotDue,
     StoreRoots,
-    LightweightBackup,
     BackupRoots,
     Listing,
     TopologyChanged,
@@ -614,7 +585,6 @@ impl Stage {
         match self {
             Stage::NotDue => "not_due",
             Stage::StoreRoots => "store_roots",
-            Stage::LightweightBackup => "lightweight_backup",
             Stage::BackupRoots => "backup_roots",
             Stage::Listing => "listing",
             Stage::TopologyChanged => "topology_changed",
@@ -675,7 +645,6 @@ struct RoundSummary {
     recycled: Usage,
     /// Moved to the recycle path in this round.
     deleted: Usage,
-    precondition_failures: u64,
     delete_errors: u64,
 }
 

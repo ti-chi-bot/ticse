@@ -403,9 +403,11 @@ Packed roots retain their exact content bucket and object key; unpacked roots
 use the target cluster's rewritten IDs, including parent snapshots. Only
 unchanged nonempty ETags permit parsed-manifest cache reuse. Listing or metadata
 errors abort the collection, and a failed collection must block the namespace's
-deletion round. Existing lightweight manifests also block deletion: their
-complete file inventory requires WAL reconstruction, which this collector does
-not perform. Backup expiration remains the backup owner's responsibility.
+deletion round. Lightweight manifests are not roots: their complete file
+inventory requires WAL reconstruction, which this collector does not perform.
+DFS GC runs alongside them, and an SST that only an old restore point needs is
+put back from the recycle path before that restore. Backup expiration remains
+the backup owner's responsibility.
 
 ## Online packed backup
 

@@ -960,7 +960,7 @@ Design rationale:
 Design rationale:
 - IA GC is only needed when IA tiering is active and remote cop is enabled.
 
-### Standalone DFS GC
+### DFS GC
 
 DFS GC lives in `cloud_worker::dfs_gc` and runs on a dedicated thread of the
 TiBR worker when `[dfs-gc] enabled` is set. It combines the Store roots from the existing `/kvengine/files` endpoint with

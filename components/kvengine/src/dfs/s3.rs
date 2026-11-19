@@ -1492,56 +1492,6 @@ impl S3FsCore {
         }
     }
 
-    /// Deletes using AWS S3's atomic ETag precondition. Custom S3-compatible
-    /// endpoints are rejected because they may silently ignore `If-Match`.
-    pub async fn delete_object_if_match(&self, key: String, etag: String) -> dfs::Result<bool> {
-        if self.read_only {
-            return Err(Error::ReadOnly);
-        }
-        if etag.trim().is_empty() || etag.trim() == "*" {
-            return Err(Error::Other(
-                "conditional delete requires a specific ETag".into(),
-            ));
-        }
-        http::HeaderValue::from_str(&etag)
-            .map_err(|err| Error::Other(format!("invalid conditional-delete ETag: {err}")))?;
-        let hostname = self.hostname.to_ascii_lowercase();
-        if !hostname.ends_with(".amazonaws.com") && !hostname.ends_with(".amazonaws.com.cn") {
-            return Err(Error::Other(
-                "conditional delete is only supported for AWS S3 endpoints".into(),
-            ));
-        }
-
-        // https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html
-        // Keep the same precondition on retries, including after an uncertain
-        // response, so a replacement object cannot be deleted by a retry.
-        let mut retry_count = 0;
-        loop {
-            let mut req = self.new_request("DELETE", &key);
-            req.add_header("If-Match", &etag);
-            match self.dispatch(req, DeleteObjectError::from_response).await {
-                Ok(_) => return Ok(true),
-                Err(RusotoError::Unknown(response))
-                    if response.status == StatusCode::PRECONDITION_FAILED =>
-                {
-                    return Ok(false);
-                }
-                Err(err) if self.is_err_not_found(&err) => return Ok(true),
-                Err(err)
-                    if self.is_err_retryable(&err) && retry_count < self.opts.max_retry_count =>
-                {
-                    retry_count += 1;
-                    tokio::time::sleep(retry_sleep_duration(
-                        retry_count,
-                        self.opts.retry_sleep_interval.0,
-                    ))
-                    .await;
-                }
-                Err(err) => return Err(err.into()),
-            }
-        }
-    }
-
     /// Copy object from `source_file_id` to `target_file_id`.
     ///
     /// `source_file_id` and `target_file_id` can be the same. And it's the only
@@ -2543,10 +2493,6 @@ impl Dfs for S3Fs {
         self.core.delete_object(key, file_name).await
     }
 
-    async fn delete_object_if_match(&self, key: String, etag: String) -> dfs::Result<bool> {
-        self.core.delete_object_if_match(key, etag).await
-    }
-
     async fn object_size(&self, key: String, file_name: String) -> crate::dfs::Result<u64> {
         self.core.object_size(key, file_name).await
     }
@@ -3143,87 +3089,6 @@ mod tests {
             sstable::new_filename,
         },
     };
-
-    #[test]
-    fn test_conditional_delete_sends_etag_and_preserves_precondition_failure() {
-        for (status, expected) in [
-            (204, Some(true)),
-            (404, Some(true)),
-            (412, Some(false)),
-            (403, None),
-        ] {
-            let requests = Arc::new(AtomicUsize::new(0));
-            let seen = requests.clone();
-            let dispatcher =
-                MockRequestDispatcher::with_status(status).with_request_checker(move |request| {
-                    seen.fetch_add(1, Ordering::SeqCst);
-                    assert_eq!(request.method, "DELETE");
-                    assert_eq!(request.path, "/prefix/00/0000000000000001.sst");
-                    assert_eq!(
-                        request.headers.get("if-match").unwrap(),
-                        &vec![b"\"observed-etag\"".to_vec()]
-                    );
-                });
-            let core = S3FsCore::new_with_s3_client(
-                rusoto_core::Client::new_with(MockCredentialsProvider, dispatcher),
-                "https://s3.us-west-2.amazonaws.com".into(),
-                "us-west-2".into(),
-                "bucket".into(),
-                "prefix".into(),
-                ConnOptions::default(),
-                false,
-            );
-            let result = core
-                .runtime
-                .as_ref()
-                .unwrap()
-                .block_on(core.delete_object_if_match(
-                    "prefix/00/0000000000000001.sst".into(),
-                    "\"observed-etag\"".into(),
-                ));
-            match expected {
-                Some(expected) => assert_eq!(result.unwrap(), expected),
-                None => {
-                    result.unwrap_err();
-                }
-            }
-            assert_eq!(requests.load(Ordering::SeqCst), 1);
-        }
-    }
-
-    #[test]
-    fn test_conditional_delete_rejects_unsafe_requests_before_dispatch() {
-        for (read_only, endpoint, etag) in [
-            (true, "https://s3.us-west-2.amazonaws.com", "\"etag\""),
-            (false, "https://s3.us-west-2.amazonaws.com", ""),
-            (false, "https://s3.us-west-2.amazonaws.com", "*"),
-            (false, "https://s3.us-west-2.amazonaws.com", "etag\r\n"),
-            (false, "http://127.0.0.1:9000", "\"etag\""),
-            (false, "https://amazonaws.com.example.org", "\"etag\""),
-        ] {
-            let dispatcher = MockRequestDispatcher::with_status(204)
-                .with_request_checker(|_| panic!("unsafe conditional delete was dispatched"));
-            let core = S3FsCore::new_with_s3_client(
-                rusoto_core::Client::new_with(MockCredentialsProvider, dispatcher),
-                endpoint.into(),
-                "us-west-2".into(),
-                "bucket".into(),
-                "prefix".into(),
-                ConnOptions::default(),
-                read_only,
-            );
-            let result = core
-                .runtime
-                .as_ref()
-                .unwrap()
-                .block_on(core.delete_object_if_match("prefix/file".into(), etag.into()));
-            if read_only {
-                assert!(matches!(result, Err(Error::ReadOnly)));
-            } else {
-                result.unwrap_err();
-            }
-        }
-    }
 
     #[test]
     fn test_list_preserves_etag_and_rejects_invalid_response() {

@@ -17,11 +17,10 @@ use std::collections::BTreeMap;
 use anyhow::{Result, ensure};
 use chrono::{DateTime, Utc};
 
-/// Object identity from a complete DFS listing. A replacement starts a new
-/// grace period, even when it reuses a file name.
+/// Object identity from a complete DFS listing. A rewrite of the same key
+/// changes the modification time and starts a new grace period.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Object {
-    pub etag: String,
     pub modified: DateTime<Utc>,
     pub size: u64,
 }
@@ -72,7 +71,6 @@ impl State {
         let mut candidates = BTreeMap::new();
         let mut ready = Vec::new();
         for (key, object) in absent {
-            ensure!(!object.etag.is_empty(), "missing ETag for {key}");
             let previous = history
                 .and_then(|history| history.get(&key))
                 .filter(|c| c.object == object);
@@ -110,15 +108,16 @@ mod tests {
         Utc.timestamp_opt(1_800_000_000, 0).unwrap()
     }
 
-    fn absent(etag: &str) -> BTreeMap<String, Object> {
+    /// The single listed object, last written at `modified`.
+    fn absent(modified: DateTime<Utc>) -> BTreeMap<String, Object> {
         BTreeMap::from([(
             "cluster/00/0000000000000001.sst".into(),
-            Object {
-                etag: etag.into(),
-                modified: now() - Duration::days(10),
-                size: 50,
-            },
+            Object { modified, size: 50 },
         )])
+    }
+
+    fn written() -> DateTime<Utc> {
+        now() - Duration::days(10)
     }
 
     /// Completes a round with one-hour rounds, a three-day grace, and a gap
@@ -139,25 +138,30 @@ mod tests {
 
     #[test]
     fn test_gc_requires_repeated_observation_and_full_grace() {
-        let (state, ready) = round(&State::default(), now(), absent("v1")).unwrap();
+        let (state, ready) = round(&State::default(), now(), absent(written())).unwrap();
         assert!(ready.is_empty());
-        let (state, ready) = round(&state, now() + Duration::days(2), absent("v1")).unwrap();
+        let (state, ready) = round(&state, now() + Duration::days(2), absent(written())).unwrap();
         assert!(ready.is_empty());
-        let (_, ready) = round(&state, now() + Duration::days(3), absent("v1")).unwrap();
+        let (_, ready) = round(&state, now() + Duration::days(3), absent(written())).unwrap();
         assert_eq!(ready.len(), 1);
     }
 
     #[test]
     fn test_gc_reappearance_and_replacement_restart_grace() {
-        let (state, _) = round(&State::default(), now(), absent("v1")).unwrap();
-        let (replaced, ready) = round(&state, now() + Duration::days(4), absent("v2")).unwrap();
+        let (state, _) = round(&State::default(), now(), absent(written())).unwrap();
+        let (replaced, ready) = round(
+            &state,
+            now() + Duration::days(4),
+            absent(written() + Duration::days(1)),
+        )
+        .unwrap();
         assert!(ready.is_empty());
         assert_eq!(
             replaced.candidates.values().next().unwrap().first_zero_ref,
             now() + Duration::days(4)
         );
         let (referenced, _) = round(&state, now() + Duration::days(4), BTreeMap::new()).unwrap();
-        let (_, ready) = round(&referenced, now() + Duration::days(5), absent("v1")).unwrap();
+        let (_, ready) = round(&referenced, now() + Duration::days(5), absent(written())).unwrap();
         assert!(ready.is_empty());
     }
 
@@ -167,7 +171,7 @@ mod tests {
             state
                 .complete_round(
                     at,
-                    absent("v1"),
+                    absent(written()),
                     Duration::hours(1),
                     Duration::hours(3),
                     Duration::days(3),
@@ -194,9 +198,9 @@ mod tests {
 
     #[test]
     fn test_gc_early_round_and_clock_regression_do_not_advance_history() {
-        let (state, _) = round(&State::default(), now(), absent("v1")).unwrap();
-        round(&state, now() + Duration::minutes(30), absent("v1")).unwrap_err();
-        round(&state, now() - Duration::hours(1), absent("v1")).unwrap_err();
+        let (state, _) = round(&State::default(), now(), absent(written())).unwrap();
+        round(&state, now() + Duration::minutes(30), absent(written())).unwrap_err();
+        round(&state, now() - Duration::hours(1), absent(written())).unwrap_err();
         assert_eq!(state.last_completed_at, Some(now()));
     }
 }
