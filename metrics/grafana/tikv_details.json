@@ -48067,7 +48067,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "DFS GC rounds by result. A failed round is labeled by its first failed step, such as lightweight_backup or listing",
+          "description": "DFS GC rounds by result. A failed round is labeled by its first failed step, such as store_roots or listing",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -48481,7 +48481,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "Canonical SST bytes in the last completed round: store_ref is used by a Store, backup_only_ref only by retained backups; too_young, candidate and eligible are unreferenced",
+          "description": "Canonical SST bytes in the last completed round: store_ref is used by a Store, backup_only_ref only by retained backups; too_young, candidate and eligible are unreferenced. recycled is what the recycle path still holds",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -48614,7 +48614,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "Canonical SST objects in the last completed round",
+          "description": "Canonical SST objects in the last completed round, plus recycled for the recycle path",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -48880,7 +48880,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "SST bytes and objects deleted by DFS GC",
+          "description": "SST bytes and objects moved to the recycle path by DFS GC",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -48992,7 +48992,7 @@
           "thresholds": [],
           "timeFrom": null,
           "timeShift": null,
-          "title": "DFS GC Deleted",
+          "title": "DFS GC Moved to Recycle Path",
           "tooltip": {
             "msResolution": true,
             "shared": true,
@@ -49038,7 +49038,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "Deletes not performed. precondition retained an object whose ETag changed; error is a failed request",
+          "description": "Moves not completed, by the failed step: copy or delete. A failed delete stops the moves of that round",
           "editable": true,
           "error": false,
           "fieldConfig": {
@@ -49125,7 +49125,7 @@
           "thresholds": [],
           "timeFrom": null,
           "timeShift": null,
-          "title": "DFS GC Delete Failures",
+          "title": "DFS GC Move Failures",
           "tooltip": {
             "msResolution": true,
             "shared": true,
@@ -49171,7 +49171,7 @@
           "bars": false,
           "cacheTimeout": null,
           "datasource": "${DS_TEST-CLUSTER}",
-          "description": "Root inventory of the last completed round, and whether DFS GC runs with deletion enabled",
+          "description": "Root inventory of the last completed round, and whether DFS GC runs with moves enabled",
           "editable": true,
           "error": false,
           "fieldConfig": {
