@@ -77,6 +77,12 @@ lazy_static! {
         "Time since the oldest candidate SST first lost all roots"
     )
     .unwrap();
+    pub static ref DFS_GC_REREFERENCED_OBJECTS: IntCounterVec = register_int_counter_vec!(
+        "tikv_worker_dfs_gc_rereferenced_objects_total",
+        "Candidate SSTs that a root references again, by their state in the previous complete round: `candidate` or `eligible`",
+        &["state"]
+    )
+    .unwrap();
     pub static ref DFS_GC_DELETED_OBJECTS: IntCounter = register_int_counter!(
         "tikv_worker_dfs_gc_deleted_objects_total",
         "SST objects removed from their original keys by DFS GC: moved to the recycle path, or deleted in delete mode"

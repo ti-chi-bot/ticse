@@ -35,10 +35,14 @@ pub struct Candidate {
 /// Candidate history built by complete inventory and root scans. It lives only
 /// in memory: a restarted process observes every object anew, which delays
 /// reclamation but never shortens a grace period.
+///
+/// Candidates are keyed by SST file ID. Only canonical SST objects are
+/// candidates, and a canonical key follows from its file ID, so the history
+/// does not hold one key string per unreferenced object.
 #[derive(Debug, Default)]
 pub struct State {
     pub last_completed_at: Option<DateTime<Utc>>,
-    pub candidates: BTreeMap<String, Candidate>,
+    pub candidates: BTreeMap<u64, Candidate>,
 }
 
 impl State {
@@ -53,11 +57,11 @@ impl State {
     pub fn complete_round(
         &self,
         now: DateTime<Utc>,
-        absent: BTreeMap<String, Object>,
+        absent: BTreeMap<u64, Object>,
         round_interval: chrono::Duration,
         max_round_gap: chrono::Duration,
         grace: chrono::Duration,
-    ) -> Result<(Self, Vec<String>)> {
+    ) -> Result<(Self, Vec<u64>)> {
         let mut history = Some(&self.candidates);
         if let Some(last) = self.last_completed_at {
             ensure!(
@@ -70,14 +74,14 @@ impl State {
         }
         let mut candidates = BTreeMap::new();
         let mut ready = Vec::new();
-        for (key, object) in absent {
+        for (id, object) in absent {
             let previous = history
-                .and_then(|history| history.get(&key))
+                .and_then(|history| history.get(&id))
                 .filter(|c| c.object == object);
             let candidate = match previous {
                 Some(previous) => {
                     if now - previous.first_zero_ref >= grace {
-                        ready.push(key.clone());
+                        ready.push(id);
                     }
                     previous.clone()
                 }
@@ -86,7 +90,7 @@ impl State {
                     first_zero_ref: now,
                 },
             };
-            candidates.insert(key, candidate);
+            candidates.insert(id, candidate);
         }
         Ok((
             Self {
@@ -109,11 +113,8 @@ mod tests {
     }
 
     /// The single listed object, last written at `modified`.
-    fn absent(modified: DateTime<Utc>) -> BTreeMap<String, Object> {
-        BTreeMap::from([(
-            "cluster/00/0000000000000001.sst".into(),
-            Object { modified, size: 50 },
-        )])
+    fn absent(modified: DateTime<Utc>) -> BTreeMap<u64, Object> {
+        BTreeMap::from([(1, Object { modified, size: 50 })])
     }
 
     fn written() -> DateTime<Utc> {
@@ -125,8 +126,8 @@ mod tests {
     fn round(
         state: &State,
         at: DateTime<Utc>,
-        absent: BTreeMap<String, Object>,
-    ) -> Result<(State, Vec<String>)> {
+        absent: BTreeMap<u64, Object>,
+    ) -> Result<(State, Vec<u64>)> {
         state.complete_round(
             at,
             absent,

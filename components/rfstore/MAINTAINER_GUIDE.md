@@ -1336,9 +1336,9 @@ DFS GC roots.
   `/kvengine/files` for the cluster DFS GC: current, pending-apply, and
   persisted-metadata files, plus the blacklist. A peer whose metadata cannot be
   read fails the request instead of returning partial roots. The scan is not
-  atomic across peers; the
-  GC tolerates a peer created mid-scan because a file reported by any later
-  round loses its unreferenced history.
+  atomic across peers: a peer created mid-scan may be missing and a peer
+  destroyed mid-scan is skipped. The GC tolerates both because a file reported
+  by any later round loses its unreferenced history.
 
 IA GC behavior.
 - When IA is enabled, `IaGcRunner` removes expired IA metadata.

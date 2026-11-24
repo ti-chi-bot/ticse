@@ -234,6 +234,10 @@ async fn root_server(status: StatusCode, complete: bool, roots: &[u64]) -> (Stor
     (store, server)
 }
 
+/// An SST that the store roots of a test reference, so that the namespace is
+/// seen to belong to the cluster.
+const LIVE: u64 = 99;
+
 fn object(dfs: &TestDfs, id: u64) -> ListObjectContent {
     ListObjectContent {
         key: dfs.file_key(id, FileType::Sst),
@@ -250,15 +254,19 @@ fn recycled(dfs: &TestDfs, id: u64) -> ListObjectContent {
     object
 }
 
-/// A worker whose history already holds every current object as a candidate
-/// that lost its roots four days ago, last confirmed two hours ago.
+/// A worker whose history already holds every current canonical SST as a
+/// candidate that lost its roots four days ago, last confirmed two hours ago.
 fn worker(dfs: Arc<TestDfs>, store: Store, change_topology: bool) -> Worker {
     let candidates = dfs
         .objects
         .lock()
         .unwrap()
         .iter()
-        .map(|object| {
+        .filter_map(|object| {
+            let (id, _) = try_parse_sst_file_id(&object.key)?;
+            if dfs.file_key(id, FileType::Sst) != object.key {
+                return None;
+            }
             let candidate = state::Candidate {
                 object: Object {
                     modified: DateTime::parse_from_rfc3339(&object.last_modified)
@@ -268,7 +276,7 @@ fn worker(dfs: Arc<TestDfs>, store: Store, change_topology: bool) -> Worker {
                 },
                 first_zero_ref: Utc::now() - chrono::Duration::days(4),
             };
-            (object.key.clone(), candidate)
+            Some((id, candidate))
         })
         .collect();
     Worker {
@@ -323,13 +331,13 @@ async fn test_incomplete_round_never_moves_or_changes_history() {
             Stage::TopologyChanged,
         ),
     ] {
-        let (store, _server) = root_server(status, complete, &[]).await;
+        let (store, _server) = root_server(status, complete, &[LIVE]).await;
         let dfs = Arc::new(TestDfs {
             fail_second_page,
             fail_backup_listing,
             ..Default::default()
         });
-        dfs.objects.lock().unwrap().push(object(&dfs, 11));
+        *dfs.objects.lock().unwrap() = vec![object(&dfs, 11), object(&dfs, LIVE)];
         let mut worker = worker(dfs.clone(), store, change_topology);
         let before = format!("{:?}", worker.state);
         assert_eq!(worker.round().await.unwrap_err().0, stage);
@@ -373,40 +381,65 @@ async fn test_complete_round_moves_only_canonical_unreferenced_ssts() {
 
 #[tokio::test]
 async fn test_failed_copy_keeps_the_original_and_its_candidate() {
-    let (store, _server) = root_server(StatusCode::OK, true, &[]).await;
+    let (store, _server) = root_server(StatusCode::OK, true, &[LIVE]).await;
     let dfs = Arc::new(TestDfs {
         fail_copy: true,
         ..Default::default()
     });
-    let dead = object(&dfs, 11);
-    dfs.objects.lock().unwrap().push(dead.clone());
+    dfs.objects.lock().unwrap().push(object(&dfs, 11));
     let mut worker = worker(dfs.clone(), store, false);
+    dfs.objects.lock().unwrap().push(object(&dfs, LIVE));
+    let before = dfs.keys();
     let summary = worker.round().await.unwrap();
     assert_eq!(summary.delete_errors, 1);
     assert!(dfs.deletes.lock().unwrap().is_empty());
-    assert_eq!(dfs.keys(), vec![dead.key.clone()]);
-    assert!(worker.state.candidates.contains_key(&dead.key));
+    assert_eq!(dfs.keys(), before);
+    assert!(worker.state.candidates.contains_key(&11));
+}
+
+#[tokio::test]
+async fn test_repeated_copy_failures_stop_the_round() {
+    let (store, _server) = root_server(StatusCode::OK, true, &[LIVE]).await;
+    let dfs = Arc::new(TestDfs {
+        fail_copy: true,
+        ..Default::default()
+    });
+    let dead = MAX_CONSECUTIVE_COPY_FAILURES + 5;
+    *dfs.objects.lock().unwrap() = (0..dead).map(|id| object(&dfs, 1000 + id)).collect();
+    let mut worker = worker(dfs.clone(), store, false);
+    dfs.objects.lock().unwrap().push(object(&dfs, LIVE));
+    worker.config.concurrency = 1;
+    let summary = worker.round().await.unwrap();
+    assert_eq!(summary.eligible.objects, dead);
+    assert_eq!(summary.delete_errors, MAX_CONSECUTIVE_COPY_FAILURES);
+    assert_eq!(
+        dfs.copies.lock().unwrap().len() as u64,
+        MAX_CONSECUTIVE_COPY_FAILURES
+    );
+    assert!(dfs.deletes.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
 async fn test_source_that_expired_after_listing_is_not_a_failure() {
-    let (store, _server) = root_server(StatusCode::OK, true, &[]).await;
+    let (store, _server) = root_server(StatusCode::OK, true, &[LIVE]).await;
     let dfs = Arc::new(TestDfs {
         source_expires: true,
         ..Default::default()
     });
     dfs.objects.lock().unwrap().push(object(&dfs, 11));
     let mut worker = worker(dfs.clone(), store, false);
+    let live = object(&dfs, LIVE);
+    dfs.objects.lock().unwrap().push(live.clone());
     let summary = worker.round().await.unwrap();
     assert_eq!(summary.delete_errors, 0);
     assert_eq!(summary.deleted, Usage::default());
     assert!(dfs.deletes.lock().unwrap().is_empty());
-    assert!(dfs.keys().is_empty());
+    assert_eq!(dfs.keys(), vec![live.key]);
 }
 
 #[tokio::test]
 async fn test_failed_delete_stops_copying_more_candidates() {
-    let (store, _server) = root_server(StatusCode::OK, true, &[]).await;
+    let (store, _server) = root_server(StatusCode::OK, true, &[LIVE]).await;
     let dfs = Arc::new(TestDfs {
         fail_delete: true,
         ..Default::default()
@@ -414,24 +447,25 @@ async fn test_failed_delete_stops_copying_more_candidates() {
     let originals = vec![object(&dfs, 11), object(&dfs, 12), object(&dfs, 13)];
     *dfs.objects.lock().unwrap() = originals.clone();
     let mut worker = worker(dfs.clone(), store, false);
+    dfs.objects.lock().unwrap().push(object(&dfs, LIVE));
     worker.config.concurrency = 1;
     let summary = worker.round().await.unwrap();
     assert_eq!(summary.delete_errors, 1);
     // One copy was made before the delete failed; every original is kept.
     assert_eq!(dfs.copies.lock().unwrap().len(), 1);
-    for original in originals {
+    for (id, original) in (11..).zip(originals) {
         assert!(dfs.keys().contains(&original.key));
-        assert!(worker.state.candidates.contains_key(&original.key));
+        assert!(worker.state.candidates.contains_key(&id));
     }
 }
 
 #[tokio::test]
 async fn test_rewritten_object_starts_a_new_grace_period() {
-    let (store, _server) = root_server(StatusCode::OK, true, &[]).await;
+    let (store, _server) = root_server(StatusCode::OK, true, &[LIVE]).await;
     let dfs = Arc::new(TestDfs::default());
-    let dead = object(&dfs, 11);
-    dfs.objects.lock().unwrap().push(dead.clone());
+    dfs.objects.lock().unwrap().push(object(&dfs, 11));
     let mut worker = worker(dfs.clone(), store, false);
+    dfs.objects.lock().unwrap().push(object(&dfs, LIVE));
 
     // The key was written again after the candidate was recorded.
     let rewritten = Utc::now() - chrono::Duration::days(1);
@@ -439,7 +473,7 @@ async fn test_rewritten_object_starts_a_new_grace_period() {
     worker.round().await.unwrap();
     assert!(dfs.copies.lock().unwrap().is_empty());
     assert!(dfs.deletes.lock().unwrap().is_empty());
-    let candidate = &worker.state.candidates[&dead.key];
+    let candidate = &worker.state.candidates[&11];
     assert_eq!(candidate.object.modified, rewritten);
     assert!(Utc::now() - candidate.first_zero_ref < chrono::Duration::minutes(1));
 }
@@ -470,10 +504,11 @@ async fn test_delete_mode_removes_the_sst_without_a_recycled_copy() {
 
 #[tokio::test]
 async fn test_dryrun_round_records_candidates_without_moving() {
-    let (store, _server) = root_server(StatusCode::OK, true, &[]).await;
+    let (store, _server) = root_server(StatusCode::OK, true, &[LIVE]).await;
     let dfs = Arc::new(TestDfs::default());
     dfs.objects.lock().unwrap().push(object(&dfs, 11));
     let mut worker = worker(dfs.clone(), store, false);
+    dfs.objects.lock().unwrap().push(object(&dfs, LIVE));
     worker.config.mode = DfsGcMode::Dryrun;
     let before = worker.state.last_completed_at;
     worker.round().await.unwrap();
@@ -599,7 +634,9 @@ fn test_enabled_config_requires_explicit_prefix_and_multi_day_grace() {
         toml::from_str("[dfs]\nprefix = 'cluster'\n[dfs-gc]\nenabled = true\n").unwrap();
     assert_eq!(config.dfs_gc.mode, DfsGcMode::Dryrun);
     config.validate().unwrap();
-    for prefix in ["", "/"] {
+    // Backup manifests are listed under the prefix as written, so a
+    // slash-wrapped prefix would hide them.
+    for prefix in ["", "/", "/cluster", "cluster/"] {
         config.dfs.prefix = prefix.into();
         config.validate().unwrap_err();
     }
@@ -651,4 +688,55 @@ async fn test_round_summary_classifies_every_canonical_sst() {
     assert_eq!(summary.recycled, usage(20));
     assert_eq!(summary.deleted, usage(50));
     assert_eq!(*dfs.deletes.lock().unwrap(), vec![eligible.key]);
+}
+
+#[tokio::test]
+async fn test_candidate_referenced_again_is_reported_by_its_state() {
+    let (store, _server) = root_server(StatusCode::OK, true, &[11, 12, 13]).await;
+    let dfs = Arc::new(TestDfs::default());
+    let missed = object(&dfs, 11);
+    *dfs.objects.lock().unwrap() = vec![missed.clone(), object(&dfs, 12), object(&dfs, 13)];
+    let mut worker = worker(dfs.clone(), store, false);
+    // The previous round, two hours ago, found 11 eligible. 12 had been a
+    // candidate for a day, and 13 was one hour short of the grace period.
+    for (id, unreferenced_for) in [(12, 24), (13, 73)] {
+        worker.state.candidates.get_mut(&id).unwrap().first_zero_ref =
+            Utc::now() - chrono::Duration::hours(unreferenced_for);
+    }
+
+    let summary = worker.round().await.unwrap();
+
+    assert_eq!(summary.rereferenced_eligible, 1);
+    assert_eq!(summary.rereferenced_eligible_sample, vec![missed.key]);
+    assert_eq!(summary.rereferenced_candidates, 2);
+    assert!(worker.state.candidates.is_empty());
+    assert!(dfs.deletes.lock().unwrap().is_empty());
+
+    // An SST that stays referenced is not reported again.
+    worker.state.last_completed_at = Some(Utc::now() - chrono::Duration::hours(2));
+    let summary = worker.round().await.unwrap();
+    assert_eq!(summary.rereferenced_eligible, 0);
+    assert_eq!(summary.rereferenced_candidates, 0);
+}
+
+#[tokio::test]
+async fn test_prefix_of_another_cluster_fails_the_round() {
+    // The stores reference a file, but no SST under the prefix is theirs.
+    let (store, _server) = root_server(StatusCode::OK, true, &[12]).await;
+    let dfs = Arc::new(TestDfs::default());
+    dfs.objects.lock().unwrap().push(object(&dfs, 11));
+    let mut worker = worker(dfs.clone(), store, false);
+    let before = format!("{:?}", worker.state);
+
+    assert_eq!(
+        worker.round().await.unwrap_err().0,
+        Stage::NamespaceMismatch
+    );
+    assert!(dfs.copies.lock().unwrap().is_empty());
+    assert!(dfs.deletes.lock().unwrap().is_empty());
+    assert_eq!(format!("{:?}", worker.state), before);
+
+    // A namespace without unreferenced SSTs, as in a new cluster, completes.
+    dfs.objects.lock().unwrap().clear();
+    worker.round().await.unwrap();
 }

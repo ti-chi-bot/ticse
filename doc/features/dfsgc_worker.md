@@ -71,11 +71,21 @@ mode = "dryrun"
 ```
 
 DFS credentials and TLS come from the same environment overrides as the worker.
-The bucket and cluster prefix must be explicit. Do not share a prefix among
+The bucket and cluster prefix must be explicit, and the prefix must not start
+or end with a slash: backup manifests are written under the prefix without
+surrounding slashes, so GC would not find them. Do not share a prefix among
 independent clusters. With `mode = "dryrun"` the process only records
 candidates.
 
 Before setting `mode = "move"`:
+
+- run `dryrun` for longer than `zero-ref-grace` and check that
+  `rereferenced_objects_total{state="eligible"}` stayed at zero. Every such SST
+  would have been moved while a root still needed it;
+- make sure `cse-ctl archive` does not run in the namespace. It reads, at their
+  original keys, the SSTs that one daily backup holds and the next one dropped,
+  and it does so `--start-archive-duration` (91 days by default) later, long
+  after GC has moved them. It does not look in the recycle path;
 
 - configure a lifecycle rule that expires objects under
   `<prefix>/gc_deleted/`. Its retention is the recovery window; start long
@@ -99,7 +109,7 @@ metrics. Gauges describe the last completed round; counters accumulate.
 
 - `round_total{result}`: `success`, `delete_failed`, `timeout`, or the first
   failed step (`not_due`, `store_roots`, `backup_roots`, `listing`,
-  `topology_changed`, `recycled_in_use`).
+  `namespace_mismatch`, `topology_changed`, `recycled_in_use`).
   `last_success_timestamp_seconds` and `round_duration_seconds{phase}` show
   progress and slow phases.
 - `objects{state}` and `bytes{state}` split canonical SSTs into `store_ref`
@@ -110,6 +120,13 @@ metrics. Gauges describe the last completed round; counters accumulate.
 - `unreferenced_bytes{age}` and `oldest_candidate_age_seconds` show the backlog
   by time since an object first lost all roots; in `dryrun` mode this is the
   reclaimable amount.
+- `rereferenced_objects_total{state}` counts the SSTs that were unreferenced in
+  the previous complete round and are referenced now. `candidate` ones were
+  still within the grace period in that round: a file published late, such as
+  a compaction result, or a peer that one scan missed. `eligible` ones had
+  passed the grace period, so root collection missed a file in use; each round
+  logs a sample of them. In `move` and `delete` mode an eligible SST is reclaimed in the round
+  that finds it eligible, so this state is mainly a `dryrun` signal.
 - `deleted_objects_total`, `deleted_bytes_total`, and
   `delete_failures_total{reason}` (the failed step, `copy` or `delete`) report
   the SSTs removed from their original keys, by a move or a delete.
@@ -156,7 +173,15 @@ completes the entire object listing before it updates candidate history. Store
 collection must finish within 30 seconds, and PD store membership is checked
 again after listing. Missing stores, an old endpoint, malformed metadata,
 incomplete pagination, or listing errors prevent history advancement and any
-move.
+move. So does a listing in which unreferenced SSTs exist but no SST is
+referenced by a store (`namespace_mismatch`): the DFS prefix then belongs to
+another cluster than the PD endpoints. This check is best effort, because file
+IDs of two clusters can coincide.
+
+The listing is sequential and covers every object under the prefix. In a large
+namespace, raise `round-timeout` until rounds stop ending with `timeout`;
+`round_duration_seconds{phase="listing"}` shows how long a listing takes. The
+history-reset gap grows with `round-timeout`.
 
 Only canonical `<prefix>/<hash>/<16-hex-id>.sst` keys are candidates. Objects
 younger than `min-object-age` are ignored. An absent object must appear in at
@@ -169,7 +194,9 @@ downtime.
 A move copies the object to `<prefix>/gc_deleted/<key without the prefix>` and
 then deletes the original. Both steps are the plain copy and delete of the
 object store, so a move works the same way on every provider. A failed copy
-keeps the original, which stays a candidate. When a delete fails after its copy,
+keeps the original, which stays a candidate; after 100 failed copies in a row
+the round stops moving, so a role without `PutObject` on the recycle path does
+not retry every candidate in every round. When a delete fails after its copy,
 as with a role without `DeleteObject`, the round stops moving; the copy left in
 the recycle path expires on its own. An object that disappeared after it was
 listed is skipped. The copy drops the object's tags, so only the rule on the

@@ -60,6 +60,13 @@ use crate::worker_limiter::WorkerLifecycle;
 /// history is not persisted, so the log is where an audit finds them.
 const READY_SAMPLE_SIZE: usize = 20;
 
+/// Copy failures in a row after which a round stops reclaiming. A failure that
+/// affects every candidate, as with a role without `PutObject` on the recycle
+/// path, would otherwise cost two requests and one log line per candidate in
+/// every round. Candidates that can never be copied do not block the others
+/// unless this many of them follow each other.
+const MAX_CONSECUTIVE_COPY_FAILURES: u64 = 100;
+
 /// What DFS GC does with an SST that stayed unreferenced for the grace period.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -126,9 +133,11 @@ impl DfsGcConfig {
             return Ok(());
         }
         // A shared prefix would mix another cluster's objects into this inventory.
+        // Backup manifests are written under the prefix without its surrounding
+        // slashes, so listing under a slash-wrapped prefix would miss them.
         ensure!(
-            !dfs.prefix.trim_matches('/').is_empty(),
-            "an explicit DFS cluster prefix is required"
+            !dfs.prefix.is_empty() && !dfs.prefix.starts_with('/') && !dfs.prefix.ends_with('/'),
+            "an explicit DFS cluster prefix without a leading or trailing slash is required"
         );
         ensure!(self.concurrency > 0, "concurrency must be positive");
         ensure!(
@@ -324,19 +333,55 @@ impl Worker {
                 ),
             ));
         }
+        // A DFS prefix that belongs to another cluster shows every SST as
+        // unreferenced. Best effort: file IDs of two clusters can coincide.
+        if summary.store_ref.objects == 0 && !absent.is_empty() {
+            return Err((
+                Stage::NamespaceMismatch,
+                anyhow!(
+                    "no SST under {} is referenced by a store of PD cluster {}",
+                    self.dfs.get_prefix(),
+                    self.cluster_id
+                ),
+            ));
+        }
         let ready = self
             .advance_history(started, absent)
             .map_err(|e| (Stage::NotDue, e))?;
         summary.record_candidates(&self.state, &ready, started);
+        self.report_rereferenced(&summary);
         observe_phase("candidates", &mut phase);
 
         if self.config.mode != DfsGcMode::Dryrun {
             self.reclaim(&ready, &mut summary).await;
             observe_phase("delete", &mut phase);
         }
+        let ready_sample: Vec<String> = ready
+            .iter()
+            .take(READY_SAMPLE_SIZE)
+            .map(|id| self.dfs.file_key(*id, FileType::Sst))
+            .collect();
         info!("DFS GC round complete"; "summary" => ?summary, "mode" => self.config.mode.as_str(),
-            "ready_sample" => ?&ready[..ready.len().min(READY_SAMPLE_SIZE)]);
+            "ready_sample" => ?ready_sample);
         Ok(summary)
+    }
+
+    /// Reports the candidates of the previous complete round that a root
+    /// references again. Called once per complete round, after the history
+    /// advanced, so that no candidate is reported twice.
+    fn report_rereferenced(&self, summary: &RoundSummary) {
+        DFS_GC_REREFERENCED_OBJECTS
+            .with_label_values(&["candidate"])
+            .inc_by(summary.rereferenced_candidates);
+        DFS_GC_REREFERENCED_OBJECTS
+            .with_label_values(&["eligible"])
+            .inc_by(summary.rereferenced_eligible);
+        if summary.rereferenced_eligible > 0 {
+            error!("SSTs that DFS GC found eligible are referenced again; root collection \
+                    missed them for the whole grace period";
+                "count" => summary.rereferenced_eligible,
+                "sample" => ?summary.rereferenced_eligible_sample);
+        }
     }
 
     fn check_due(&self, now: DateTime<Utc>) -> Result<()> {
@@ -375,16 +420,18 @@ impl Worker {
     }
 
     /// Lists the whole namespace and classifies every canonical SST. Returns
-    /// the old enough unreferenced ones, and the original keys of recycled
-    /// SSTs that a root references.
+    /// the old enough unreferenced ones by file ID, and the original keys of
+    /// recycled SSTs that a root references.
     async fn list_inventory(
         &self,
         started: DateTime<Utc>,
         live: &HashSet<u64>,
         durable_keys: &HashSet<&str>,
         summary: &mut RoundSummary,
-    ) -> Result<(BTreeMap<String, Object>, Vec<String>)> {
+    ) -> Result<(BTreeMap<u64, Object>, Vec<String>)> {
         let old_before = started - chrono::Duration::from_std(self.config.min_object_age.0)?;
+        let grace = chrono::Duration::from_std(self.config.zero_ref_grace.0)?;
+        let last_completed_at = self.state.last_completed_at;
         let prefix = self.dfs.get_prefix();
         let mut absent = BTreeMap::new();
         let mut recycled_roots = Vec::new();
@@ -412,12 +459,19 @@ impl Worker {
                     }
                     continue;
                 }
-                if live.contains(&id) {
-                    summary.store_ref.add(listed.size);
-                    continue;
-                }
-                if durable_keys.contains(listed.key.as_str()) {
-                    summary.backup_only_ref.add(listed.size);
+                let store_ref = live.contains(&id);
+                if store_ref || durable_keys.contains(listed.key.as_str()) {
+                    if store_ref {
+                        summary.store_ref.add(listed.size);
+                    } else {
+                        summary.backup_only_ref.add(listed.size);
+                    }
+                    if let Some(candidate) = self.state.candidates.get(&id) {
+                        // Whether the previous complete round found it eligible.
+                        let eligible = last_completed_at
+                            .is_some_and(|last| last - candidate.first_zero_ref >= grace);
+                        summary.record_rereferenced(listed.key, eligible);
+                    }
                     continue;
                 }
                 let modified: DateTime<Utc> = DateTime::parse_from_rfc3339(&listed.last_modified)
@@ -432,7 +486,7 @@ impl Worker {
                     size: listed.size,
                 };
                 ensure!(
-                    absent.insert(listed.key, object).is_none(),
+                    absent.insert(id, object).is_none(),
                     "DFS listing repeated an object"
                 );
             }
@@ -481,8 +535,8 @@ impl Worker {
     fn advance_history(
         &mut self,
         started: DateTime<Utc>,
-        absent: BTreeMap<String, Object>,
-    ) -> Result<Vec<String>> {
+        absent: BTreeMap<u64, Object>,
+    ) -> Result<Vec<u64>> {
         let round_interval = self.config.round_interval.0;
         // Complete rounds start at most `round_interval + round_timeout`
         // apart. One missed round keeps the history, with an interval of
@@ -503,20 +557,20 @@ impl Worker {
     /// recycle path in `move` mode, deleted in `delete` mode. An object that
     /// fails keeps its original and remains a candidate for a later round; a
     /// copy left in the recycle path expires on its own.
-    async fn reclaim(&self, ready: &[String], summary: &mut RoundSummary) {
+    async fn reclaim(&self, ready: &[u64], summary: &mut RoundSummary) {
         let candidates = &self.state.candidates;
+        let mut consecutive_copy_failures = 0;
         let mut outcomes = stream::iter(ready)
-            .map(|key| async move {
-                (
-                    key,
-                    candidates[key].object.size,
-                    self.reclaim_object(key).await,
-                )
+            .map(|id| async move {
+                let key = self.dfs.file_key(*id, FileType::Sst);
+                let outcome = self.reclaim_object(&key).await;
+                (key, candidates[id].object.size, outcome)
             })
             .buffer_unordered(self.config.concurrency);
         while let Some((key, size, outcome)) = outcomes.next().await {
             match outcome {
                 Reclaim::Removed => {
+                    consecutive_copy_failures = 0;
                     summary.deleted.add(size);
                     DFS_GC_DELETED_OBJECTS.inc();
                     DFS_GC_DELETED_BYTES.inc_by(size);
@@ -526,6 +580,12 @@ impl Worker {
                     summary.delete_errors += 1;
                     DFS_GC_DELETE_FAILURES.with_label_values(&["copy"]).inc();
                     error!("DFS GC copy to the recycle path failed"; "key" => key, "error" => %err);
+                    consecutive_copy_failures += 1;
+                    if consecutive_copy_failures >= MAX_CONSECUTIVE_COPY_FAILURES {
+                        error!("DFS GC copy keeps failing; nothing more is reclaimed in this round";
+                            "failed_in_a_row" => consecutive_copy_failures);
+                        break;
+                    }
                 }
                 Reclaim::DeleteFailed(err) => {
                     summary.delete_errors += 1;
@@ -609,6 +669,9 @@ enum Stage {
     StoreRoots,
     BackupRoots,
     Listing,
+    /// Unreferenced SSTs exist but no listed SST is referenced by a store:
+    /// the DFS prefix does not belong to this PD cluster.
+    NamespaceMismatch,
     TopologyChanged,
     /// A referenced SST exists only in the recycle path. GC halts and needs
     /// an operator: restore the recycled objects, then restart the worker.
@@ -622,6 +685,7 @@ impl Stage {
             Stage::StoreRoots => "store_roots",
             Stage::BackupRoots => "backup_roots",
             Stage::Listing => "listing",
+            Stage::NamespaceMismatch => "namespace_mismatch",
             Stage::TopologyChanged => "topology_changed",
             Stage::RecycledInUse => "recycled_in_use",
         }
@@ -674,6 +738,14 @@ struct RoundSummary {
     candidate: Usage,
     /// Unreferenced for the whole grace period.
     eligible: Usage,
+    /// Candidates of the previous complete round that a root references
+    /// again: still within the grace period in that round, or already
+    /// eligible. An eligible one means root collection missed a file in use
+    /// for the whole grace period.
+    rereferenced_candidates: u64,
+    rereferenced_eligible: u64,
+    /// Keys of the first `READY_SAMPLE_SIZE` eligible ones, for the log.
+    rereferenced_eligible_sample: Vec<String>,
     unreferenced_bytes: [u64; UNREFERENCED_AGE_BUCKETS.len()],
     oldest_candidate_age_secs: i64,
     /// SSTs in the recycle path that the lifecycle rule has not expired yet.
@@ -684,11 +756,22 @@ struct RoundSummary {
 }
 
 impl RoundSummary {
-    fn record_candidates(&mut self, state: &State, ready: &[String], now: DateTime<Utc>) {
-        let ready: HashSet<&str> = ready.iter().map(String::as_str).collect();
-        for (key, candidate) in &state.candidates {
+    fn record_rereferenced(&mut self, key: String, eligible: bool) {
+        if !eligible {
+            self.rereferenced_candidates += 1;
+            return;
+        }
+        self.rereferenced_eligible += 1;
+        if self.rereferenced_eligible_sample.len() < READY_SAMPLE_SIZE {
+            self.rereferenced_eligible_sample.push(key);
+        }
+    }
+
+    fn record_candidates(&mut self, state: &State, ready: &[u64], now: DateTime<Utc>) {
+        let ready: HashSet<u64> = ready.iter().copied().collect();
+        for (id, candidate) in &state.candidates {
             let size = candidate.object.size;
-            if ready.contains(key.as_str()) {
+            if ready.contains(id) {
                 self.eligible.add(size);
             } else {
                 self.candidate.add(size);
