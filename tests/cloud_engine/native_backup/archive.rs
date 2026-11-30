@@ -357,7 +357,7 @@ fn test_archive_retries_after_reject_replay_restore(#[case] lower_memory: bool) 
     restore_keyspace::restore_keyspace(
         KEYSPACE_ID,
         KEYSPACE_ID,
-        &backup_a_name,
+        restore_keyspace::RestoreSource::BackupName(backup_a_name.to_owned()),
         None,
         s3fs.clone(),
         RestoreConfig::default_for_test(),
@@ -468,7 +468,7 @@ fn test_archive_retries_after_reject_replay_restore(#[case] lower_memory: bool) 
     restore_keyspace::restore_keyspace(
         KEYSPACE_ID,
         KEYSPACE_ID,
-        &backup_a_name,
+        restore_keyspace::RestoreSource::BackupName(backup_a_name.to_owned()),
         None,
         s3fs.clone(),
         RestoreConfig {
@@ -904,7 +904,7 @@ fn test_restore_archived_keyspace_impl(
             restore_keyspace::restore_keyspace(
                 keyspace_id,
                 keyspace_id,
-                &snapshot_backup_name,
+                restore_keyspace::RestoreSource::BackupName(snapshot_backup_name.to_owned()),
                 None,
                 s3fs.clone(),
                 restore_config,

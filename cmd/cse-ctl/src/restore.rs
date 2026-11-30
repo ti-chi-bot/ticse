@@ -18,7 +18,8 @@ use native_br::{
     restore,
     restore::{RestoreConfig, restore_pd, restore_tikv},
     restore_keyspace::{
-        ReportRestoreStepTrait, RestoreStep, RestoredKeyspace, restore_keyspace_with_cfg,
+        ReportRestoreStepTrait, RestoreSource, RestoreStep, RestoredKeyspace,
+        restore_keyspace_with_cfg,
     },
     step, step_error,
 };
@@ -246,11 +247,16 @@ fn execute_restore_keyspace_impl(
         .target_keyspace_name
         .as_deref()
         .unwrap_or(&args.keyspace_name);
+    let source = if args.packed {
+        RestoreSource::PackedBackupName(args.name.clone())
+    } else {
+        RestoreSource::BackupName(args.name.clone())
+    };
     restore_keyspace_with_cfg(
         config,
         &args.keyspace_name,
         target_keyspace_name,
-        &args.name,
+        source,
         Some(working_path),
         dfs,
         pd_client,
@@ -320,7 +326,6 @@ pub fn get_restore_keyspace_config_from_args(args: &RestoreKeyspaceArgs) -> Rest
     if args.key.exists() {
         config.security.key_path = args.key.to_str().unwrap().to_owned();
     }
-    config.restore_packed_backup = args.packed;
     config.dfs.override_from_env();
     config.security.override_from_env();
     config

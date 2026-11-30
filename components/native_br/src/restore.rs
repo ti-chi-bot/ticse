@@ -519,8 +519,6 @@ pub struct RestoreConfig {
     ///
     /// Note: this only takes effect when compression type of rlogs is lz4.
     pub cache_for_decompressed_wal_chunks: bool,
-    /// Whether to restore from a packed (maybe exotic) backup.
-    pub restore_packed_backup: bool,
     /// Maximum concurrent sending restore snapshot requests.
     /// The global max concurrency is `restore_snapshot_concurrency_factor *
     /// store_count`.
@@ -554,7 +552,6 @@ impl Default for RestoreConfig {
             restore_snapshot_concurrency_factor: DEFAULT_RESTORE_SNAPSHOT_CONCURRENCY_FACTOR,
             lower_memory: false,
             cache_for_decompressed_wal_chunks: false,
-            restore_packed_backup: false,
         }
     }
 }

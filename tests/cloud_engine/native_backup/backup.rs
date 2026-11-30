@@ -261,7 +261,7 @@ fn test_periodic_backup() {
     let res = restore_keyspace::restore_keyspace(
         KEYSPACE_ID,
         KEYSPACE_ID,
-        backup_file.name(),
+        restore_keyspace::RestoreSource::BackupName(backup_file.name().to_owned()),
         None,
         dfs.clone(),
         RestoreConfig::default(),
@@ -364,7 +364,7 @@ fn test_batch_backup() {
     let res = restore_keyspace::restore_keyspace(
         KEYSPACE_ID,
         KEYSPACE_ID,
-        backup_file,
+        restore_keyspace::RestoreSource::BackupName(backup_file.to_owned()),
         None,
         dfs.clone(),
         RestoreConfig::default(),

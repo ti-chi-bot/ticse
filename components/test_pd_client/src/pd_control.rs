@@ -43,16 +43,29 @@ impl TestPdControlServer {
         pd_client: Arc<TestPdClient>,
         keyspace_lookup: impl Fn(&str) -> Option<u32> + Send + Sync + 'static,
     ) -> Self {
+        Self::start_with_active_operators(runtime, pd_client, keyspace_lookup, Vec::new())
+    }
+
+    /// Starts a control server reporting persistent move operators for the
+    /// supplied Region IDs, without actually changing their topology.
+    pub fn start_with_active_operators(
+        runtime: &Runtime,
+        pd_client: Arc<TestPdClient>,
+        keyspace_lookup: impl Fn(&str) -> Option<u32> + Send + Sync + 'static,
+        operator_region_ids: Vec<u64>,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = listener.local_addr().unwrap().to_string();
         let keyspace_lookup: Arc<KeyspaceLookup> = Arc::new(keyspace_lookup);
         let transfer_lock = Arc::new(Mutex::new(()));
+        let operator_region_ids = Arc::new(operator_region_ids);
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
         runtime.spawn(async move {
             let make_service = make_service_fn(move |_| {
                 let pd_client = pd_client.clone();
                 let keyspace_lookup = keyspace_lookup.clone();
                 let transfer_lock = transfer_lock.clone();
+                let operator_region_ids = operator_region_ids.clone();
                 async move {
                     Ok::<_, Infallible>(service_fn(move |request| {
                         handle_request(
@@ -60,6 +73,7 @@ impl TestPdControlServer {
                             pd_client.clone(),
                             keyspace_lookup.clone(),
                             transfer_lock.clone(),
+                            operator_region_ids.clone(),
                         )
                     }))
                 }
@@ -107,6 +121,7 @@ async fn handle_request(
     pd_client: Arc<TestPdClient>,
     keyspace_lookup: Arc<KeyspaceLookup>,
     transfer_lock: Arc<Mutex<()>>,
+    operator_region_ids: Arc<Vec<u64>>,
 ) -> Result<Response<Body>, Infallible> {
     const KEYSPACE_PREFIX: &str = "/pd/api/v2/keyspaces/";
     const LABEL_RULE_PATH: &str = "/pd/api/v1/config/region-label/rule";
@@ -145,7 +160,17 @@ async fn handle_request(
             ),
         }
     } else if method == Method::GET && path == OPERATORS_PATH {
-        json_response(StatusCode::OK, serde_json::json!([]))
+        let operators = operator_region_ids
+            .iter()
+            .map(|id| {
+                serde_json::json!({
+                    "desc": "move-region", "brief": "pending", "region_id": id,
+                    "region_epoch": {"conf_ver": 1, "version": 1},
+                    "kind": pd_client::pd_control::OpKind::OpRegion as u32,
+                })
+            })
+            .collect::<Vec<_>>();
+        json_response(StatusCode::OK, serde_json::json!(operators))
     } else if method == Method::POST && path == OPERATORS_PATH {
         match hyper::body::to_bytes(request.into_body()).await {
             Ok(body) => match serde_json::from_slice::<TransferRegionRequest>(&body) {
@@ -407,6 +432,7 @@ mod tests {
                 pd_client.clone(),
                 keyspace_lookup,
                 Arc::new(Mutex::new(())),
+                Arc::new(Vec::new()),
             ))
             .unwrap();
 

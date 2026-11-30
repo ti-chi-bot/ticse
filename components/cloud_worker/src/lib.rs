@@ -346,6 +346,10 @@ fn start_server_impl(
         // Avoid panic on disk full.
         warn!("create data dir failed: {:?}", e; "path" => native_br_data_dir.display());
     }
+    match ::native_br::online_snapshot::cleanup_online_pack_work_dirs(&native_br_data_dir) {
+        Ok(removed) => info!("removed abandoned online pack directories"; "count" => removed),
+        Err(err) => warn!("online pack startup cleanup failed: {:?}", err),
+    }
     let br_manager = Arc::new(NativeBrManager::new(
         thread_pool.clone(),
         pd.clone(),

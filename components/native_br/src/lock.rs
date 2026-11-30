@@ -23,6 +23,7 @@ use crate::{
     Result,
     common::{RawRegion, RegionMetaGetter},
     error::Error,
+    restore_keyspace::RestoreDeadline,
 };
 
 // Limit the batch size to avoid exceed the size of mem tables.
@@ -86,25 +87,56 @@ impl LockResolver {
         }
     }
 
+    /// Resolves shard locks and drains all spawned tasks before returning an
+    /// error.
     pub async fn resolve_locks(&self) -> Result<ResolvedLocks> {
-        let mut resolved_locks = ResolvedLocks {
-            total_normal_locks_cnt: 0,
-            total_lock_txn_files_cnt: 0,
-            resolved_shards: vec![],
-            resolved_ts: Some(TimeStamp::from(self.truncate_ts)),
-        };
-        let shards = self.shards.clone();
+        self.resolve_locks_with_deadline(None).await
+    }
+
+    /// Checks the deadline before spawning shard tasks and while joining them.
+    /// On failure, the caller must let the resolver abort and drain its tasks.
+    pub(crate) async fn resolve_locks_with_deadline(
+        &self,
+        deadline: Option<RestoreDeadline>,
+    ) -> Result<ResolvedLocks> {
+        if let Some(deadline) = deadline {
+            deadline.remaining("lock resolution")?;
+        }
         let mut js = tokio::task::JoinSet::new();
-        for shard in shards.iter() {
+        for shard in self.shards.iter() {
             let shard_id = shard.id;
             let clone = self.clone();
             js.spawn(async move { (shard_id, clone.resolve_shard(shard_id).await) });
         }
-        while let Some(handle) = js.join_next().await {
-            let handle = handle.unwrap();
-            let (shard_id, res) = handle;
-            match res {
-                Ok((normal_locks_cnt, lock_txn_files_cnt)) => {
+        Self::join_shard_tasks(js, self.truncate_ts, deadline).await
+    }
+
+    async fn join_shard_tasks(
+        mut js: tokio::task::JoinSet<(u64, Result<(usize, usize)>)>,
+        truncate_ts: u64,
+        deadline: Option<RestoreDeadline>,
+    ) -> Result<ResolvedLocks> {
+        let mut resolved_locks = ResolvedLocks {
+            total_normal_locks_cnt: 0,
+            total_lock_txn_files_cnt: 0,
+            resolved_shards: vec![],
+            resolved_ts: Some(TimeStamp::from(truncate_ts)),
+        };
+        while !js.is_empty() {
+            let join = async {
+                let (shard_id, result) = js
+                    .join_next()
+                    .await
+                    .unwrap()
+                    .map_err(|err| -> Error { box_err!(err) })?;
+                Ok((shard_id, result?))
+            };
+            let result = match deadline {
+                Some(deadline) => deadline.run("lock resolution", join).await,
+                None => join.await,
+            };
+            match result {
+                Ok((shard_id, (normal_locks_cnt, lock_txn_files_cnt))) => {
                     if normal_locks_cnt > 0 || lock_txn_files_cnt > 0 {
                         resolved_locks.total_normal_locks_cnt += normal_locks_cnt;
                         resolved_locks.total_lock_txn_files_cnt += lock_txn_files_cnt;
@@ -113,6 +145,8 @@ impl LockResolver {
                 }
                 Err(err) => {
                     warn!("failed to resolve lock."; "err" => %err);
+                    // Abort is cooperative: a task in synchronous engine I/O must
+                    // exit before the caller can close the engine or remove its cache.
                     js.shutdown().await;
                     return Err(err);
                 }
@@ -795,7 +829,111 @@ impl ApplyLocks {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        time::Duration,
+    };
+
     use super::*;
+
+    #[test]
+    fn test_expired_lock_resolution_returns_before_spawning_shard_tasks() {
+        let (engine, _apply_tx) = kvengine::test_engine::new_test_engine();
+        let resolver = LockResolver::new(
+            "test",
+            engine.engine.clone(),
+            100,
+            DEFAULT_TXN_BATCH_SIZE,
+            RegionMetaGetter {
+                shard_store_map: Default::default(),
+                raft_engines: Default::default(),
+                static_regions: Default::default(),
+            },
+        );
+        assert!(!resolver.shards.is_empty());
+        let timeout = Duration::from_millis(1);
+        let deadline = RestoreDeadline::after(timeout).unwrap();
+        std::thread::sleep(timeout);
+
+        // Without a Tokio runtime, spawning even one shard task would panic.
+        let error =
+            futures::executor::block_on(resolver.resolve_locks_with_deadline(Some(deadline)))
+                .unwrap_err();
+        assert!(error.to_string().contains("deadline exceeded"), "{error}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_lock_resolution_timeout_drains_sync_child_before_cache_cleanup() {
+        struct ChildExit(Arc<AtomicBool>);
+        impl Drop for ChildExit {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let cache = tempfile::TempDir::new().unwrap();
+        let cache_path = cache.path().to_owned();
+        let child_cache_path = cache_path.clone();
+        let exited = Arc::new(AtomicBool::new(false));
+        let child_exited = exited.clone();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async move {
+            let _exit = ChildExit(child_exited);
+            entered_tx.send(()).unwrap();
+            // Model an engine operation that cannot observe Tokio cancellation
+            // until its synchronous I/O returns.
+            release_rx.recv().unwrap();
+            assert!(child_cache_path.exists());
+            futures::future::pending::<()>().await;
+            (1, Ok((0, 0)))
+        });
+        entered_rx.await.unwrap();
+        let deadline = RestoreDeadline::after(Duration::from_millis(20)).unwrap();
+        let resolver = tokio::spawn(async move {
+            let result = LockResolver::join_shard_tasks(tasks, 100, Some(deadline)).await;
+            // Mirror the caller's cache cleanup after lock resolution returns.
+            drop(cache);
+            result
+        });
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let returned_early = resolver.is_finished();
+        let cache_survived = cache_path.exists();
+        let child_still_running = !exited.load(Ordering::SeqCst);
+        // Always release the synchronous operation before asserting, so a failing
+        // test cannot leave a runtime worker blocked during shutdown.
+        release_tx.send(()).unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(5), resolver)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(error.to_string().contains("deadline exceeded"), "{error}");
+        assert!(!returned_early);
+        assert!(cache_survived);
+        assert!(child_still_running);
+        assert!(exited.load(Ordering::SeqCst));
+        assert!(!cache_path.exists());
+    }
+
+    #[tokio::test]
+    async fn test_lock_resolution_collects_shard_results() {
+        let mut tasks = tokio::task::JoinSet::new();
+        tasks.spawn(async { (1, Ok((2, 3))) });
+        tasks.spawn(async { (2, Ok((0, 0))) });
+        let resolved = LockResolver::join_shard_tasks(tasks, 100, None)
+            .await
+            .unwrap();
+        assert_eq!(resolved.resolved_shards, vec![1]);
+        assert_eq!(resolved.total_normal_locks_cnt, 2);
+        assert_eq!(resolved.total_lock_txn_files_cnt, 3);
+        assert_eq!(resolved.resolved_ts, Some(TimeStamp::new(100)));
+    }
 
     #[test]
     fn test_build_write_for_restore_commit_preserves_online_metadata() {

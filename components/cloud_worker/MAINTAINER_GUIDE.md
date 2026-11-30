@@ -939,7 +939,65 @@ backed-up PD metadata and reports sizes only for `ENABLED` keyspaces. Metadata
 records that cannot be parsed are omitted, and each backup's details reports
 their number as `skipped_keyspace_count`.
 
+<<<<<<< HEAD
 Offline packing reuses the startup-resolved legacy master key from `BrContext`.
+=======
+`PUT /api/v1/x/task/pack_backup/<id>?pack_mode=online_snapshot` accepts a JSON
+body containing `{"keyspaces":["ks1","ks2"]}` so thousand-keyspace requests do
+not depend on URI length limits. Parameters are parsed from the query first.
+When neither `keyspace` nor `keyspaces` is supplied in the URI, the body is
+parsed only for `keyspaces`, ignoring other fields, without a body size limit.
+Task IDs come from the URL. Pack parameters are validated before task creation;
+execution borrows the validated keyspace names. The request creates one
+independently restorable manifest per live keyspace at a common PD timestamp. It
+rejects `backup_name` and storage overrides because newly flushed files belong
+to the live physical cluster.
+
+When an online pack task reaches `Done`, its `info` field contains one outcome
+per requested keyspace, in input order. Check each `status` even when the task
+is `Done`. Use the returned `backup.path` to locate a successful manifest.
+Failed entries carry an `error` string. For example, the `info` field for a
+partially successful batch can contain the following array.
+
+```json
+[
+  {
+    "status": "succeeded",
+    "keyspace_name": "ks1",
+    "backup": {
+      "cluster_id": 42, "backup_ts": 100, "safe_ts": 100, "resolved_ts": 100,
+      "keyspace_name": "ks1", "engine_size": 4096, "keyspace_size": 4096,
+      "path": "bucket/packed_backup/online/7/00000000000000000100-392bf023-bb26-40ed-a881-b57b6438ee56.packed.meta"
+    }
+  },
+  {"status": "failed", "keyspace_name": "ks2", "error": "source keyspace metadata changed during online pack"}
+]
+```
+
+In backup mode, `Done.info` contains a single packed-backup view.
+Keyspace and Store barrier preparation, initial GC-lease acquisition, topology
+scans, and retry scans use an internal request concurrency limit of 32.
+`online-snapshot-capture-concurrency` bounds concurrent Store capture tasks,
+including preparation during capture retries. Each active Store sends serial
+batches combining Regions from all sources. Retries retain completed snapshots
+and rediscover only uncovered ranges.
+`native-br.online-pack-memtable-memory-limit` bounds retained memtable
+allocations per request (default 1 GiB); captures exceeding it spill to local
+temporary files encrypted with a job-scoped memory-only AES-GCM key, with private
+Unix directory/file permissions. Before admitting requests, startup removes
+abandoned `native_br/online-pack-*` directories. The data directory belongs to
+one worker process; cleanup does not coordinate across processes. Restore state is
+retained. Zero spills every capture. Receive/decode/encryption buffers and engine
+memory are additional. Materialization flushes each Region before loading the
+next, then resolves cross-Region transactions after the keyspace is fully
+installed. The restore-packed task skips unpack when the manifest's physical
+cluster and complete canonical file references match local DFS; other manifests
+retain the normal unpack path. The eligibility check runs on a blocking worker
+once and transfers the validated manifest into the common `restore_keyspace`
+entry without cloning or rechecking its file references. Unpacked inputs use
+the same entry by metadata name. Scheduling DFS GC separately from online packing
+is the caller's responsibility.
+>>>>>>> 83ab9b8a2c (backup: enhance online keyspaces pack backup (#7215))
 
 The actual parameters are in code and may evolve.
 The key correctness points are in the restore state machine.

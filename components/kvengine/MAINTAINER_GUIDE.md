@@ -438,6 +438,8 @@ Memtable storage invariants:
 - Split and merge require a forced memtable switch, even if empty.
 - Ensures the new shard owns a clean data boundary.
 - Initial flush uses a dedicated ChangeSet type and sets shard metadata.
+- Restore also forces a switch for pending persistent properties, even with
+  zero KV bytes; txn-file secondary rollback may change only `TXN_FILE_REF`.
 
 ### 7.3 Flush Scheduling
 

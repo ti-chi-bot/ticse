@@ -520,7 +520,14 @@ impl Engine {
         if !shard.get_initial_flushed() {
             self.load_unloaded_tables(shard.id, shard.ver, false, IoType::Import)?;
         }
-        self.switch_mem_table(shard, snap_ver, false, write_seq);
+        // A secondary txn-file rollback may only update persistent properties.
+        // Those changes must reach shard metadata even without any KV writes.
+        let force = shard
+            .get_data()
+            .get_writable_mem_table()
+            .unpersisted_props_size()
+            != 0;
+        self.switch_mem_table(shard, snap_ver, force, write_seq);
         self.set_shard_active(shard.id, true);
         self.trigger_flush(shard)
     }

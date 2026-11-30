@@ -1075,7 +1075,7 @@ impl BrContext {
             restore_config,
             keyspace_name,
             target_keyspace_name,
-            backup_file.name(),
+            restore_keyspace::RestoreSource::BackupName(backup_file.name().to_owned()),
             Some(working_path),
             self.dfs.clone(),
             self.pd_client.clone(),
@@ -1700,10 +1700,15 @@ pub mod v1x {
         error::Error as NativeBrError,
         packing::{
             CopyPackedRun, CopyStep, MigratePackEnv, PackBackupStep, PackConfig, PackContext,
+<<<<<<< HEAD
             ReportCopyStepTrait, ReportPackBackupStepTrait, ReportUnpackStepTrait, UnpackRun,
             UnpackStep, offline_pd::OfflinePd,
+=======
+            PackedRestoreSource, ReportCopyStepTrait, ReportPackBackupStepTrait,
+            ReportUnpackStepTrait, UnpackRun, UnpackStep, offline_pd::OfflinePd,
+>>>>>>> 83ab9b8a2c (backup: enhance online keyspaces pack backup (#7215))
         },
-        restore_keyspace::{self, ReportRestoreStepTrait, RestoreStep},
+        restore_keyspace::{self, ReportRestoreStepTrait, RestoreSource, RestoreStep},
     };
     use pd_client::{PdClient, pd_control::PdControl};
     use protobuf::Message;
@@ -2223,10 +2228,27 @@ pub mod v1x {
                     req.max_throughput,
                     req.id,
                 );
+<<<<<<< HEAD
                 let mut run = UnpackRun::new(mig_env, pd_cli.clone(), reporter.clone());
                 let target = run.execute().await?;
                 let mut restore_cfg = cfg.to_restore_config();
                 restore_cfg.restore_packed_backup = true;
+=======
+                let cluster_id = pd_cli.get_cluster_id()?;
+                let source = spawn_blocking(move || mig_env.prepare_restore(cluster_id))
+                    .await
+                    .unwrap();
+                let source = match source {
+                    PackedRestoreSource::Direct(packed) => {
+                        RestoreSource::DirectPacked(Box::new(packed))
+                    }
+                    PackedRestoreSource::Unpack(env) => {
+                        let mut run = UnpackRun::new(env, pd_cli.clone(), reporter.clone());
+                        RestoreSource::PackedBackupName(run.execute().await?)
+                    }
+                };
+                let restore_cfg = cfg.to_restore_config();
+>>>>>>> 83ab9b8a2c (backup: enhance online keyspaces pack backup (#7215))
                 let pd_control = PdControl::new(restore_cfg.pd.clone(), pd_cli.get_security_mgr())?;
                 let target_keyspace = pd_control.get_keyspace_by_name(&req.keyspace).await?;
                 let working_path = br_cx.working_path(req.id);
@@ -2247,7 +2269,7 @@ pub mod v1x {
                     restore_keyspace::restore_keyspace(
                         packed_keyspace_id,
                         target_keyspace.id,
-                        &target,
+                        source,
                         Some(working_path),
                         dfs,
                         restore_cfg,
@@ -3037,8 +3059,35 @@ pub mod v1x {
             .map_err(HttpError::from)
     }
 
+<<<<<<< HEAD
     async fn handle_create_pack(ctx: HttpRequestContext) -> HttpResult<Task> {
         let req: CreatePackBackupRequest = ctx.query_params()?;
+=======
+    async fn read_pack_backup_body(body: &mut Body) -> HttpResult<Vec<String>> {
+        #[derive(Deserialize)]
+        struct PackBackupBody {
+            keyspaces: Vec<String>,
+        }
+
+        // This internal API receives only a small list of keyspace names from trusted
+        // callers, which send the body promptly. Under that contract, buffering it
+        // without a size limit or shutdown cancellation is not expected to cause OOM
+        // or delay graceful shutdown.
+        let data = hyper::body::to_bytes(body)
+            .await
+            .map_err(|err| Error::CheckError(format!("failed to read pack backup body: {err}")))?;
+        let request: PackBackupBody = serde_json::from_slice(&data)
+            .map_err(|err| Error::CheckError(format!("invalid pack backup JSON body: {err}")))?;
+        Ok(request.keyspaces)
+    }
+
+    async fn handle_create_pack(mut ctx: HttpRequestContext) -> HttpResult<Task> {
+        let mut req: CreatePackBackupRequest = ctx.query_params()?;
+        if req.keyspace.is_empty() && req.keyspaces.is_empty() {
+            req.keyspaces = read_pack_backup_body(ctx.raw_req.body_mut()).await?;
+        }
+        req.validate()?;
+>>>>>>> 83ab9b8a2c (backup: enhance online keyspaces pack backup (#7215))
         ctx.br
             .spawn_task(TaskRequest::PackBackup(req.clone()))
             .map_err(HttpError::from)

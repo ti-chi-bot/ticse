@@ -151,6 +151,7 @@ pub fn init_gc_barrier(pd_client: &dyn PdClient) -> Result<u64> {
     }
 }
 
+<<<<<<< HEAD
 fn update_legacy_service_safe_point(
     pd_client: &dyn PdClient,
     safepoint: u64,
@@ -169,6 +170,24 @@ fn init_legacy_service_safe_point(pd_client: &dyn PdClient) -> Result<u64> {
             Ok(()) => {
                 info!("backup service safe point pinned"; "safepoint" => safe_point);
                 return Ok(safe_point);
+=======
+/// Selects a backup timestamp safe across TSO groups, with legacy PD fallback.
+pub fn get_backup_ts(pd_client: &dyn PdClient) -> Result<u64> {
+    block_on(get_backup_ts_async(pd_client))
+}
+
+/// Asynchronously selects the minimum timestamp across TSO groups. Falls back
+/// to ordinary TSO allocation only when PD does not implement GetMinTS.
+pub async fn get_backup_ts_async(pd_client: &dyn PdClient) -> Result<u64> {
+    match pd_client.get_min_tso().await {
+        Ok(ts) => Ok(ts.into_inner()),
+        Err(e) => {
+            if pd_client::grpc_error_is_unimplemented(&e) {
+                info!("get_min_tso is unimplemented, fall back to get_tso");
+                Ok(pd_client.get_tso().await?.into_inner())
+            } else {
+                Err(e.into())
+>>>>>>> 83ab9b8a2c (backup: enhance online keyspaces pack backup (#7215))
             }
             Err(pd_client::Error::UnsafeServiceGcSafePoint {
                 requested,
@@ -2212,6 +2231,58 @@ mod tests {
         );
         block_on(etcd.shutdown()).unwrap();
         oss.shutdown();
+    }
+
+    #[test]
+    fn test_backup_timestamp_uses_slowest_tso_group() {
+        let pd = TestPdClient::new(1, false);
+        pd.set_group_tso(1, 500);
+        pd.set_group_tso(0, 1000);
+        assert_eq!(get_backup_ts(&pd).unwrap(), 500);
+        assert_eq!(block_on(get_backup_ts_async(&pd)).unwrap(), 500);
+    }
+
+    struct TimestampPd {
+        status: grpcio::RpcStatusCode,
+    }
+    impl security::GetSecurityManager for TimestampPd {}
+    impl PdClient for TimestampPd {
+        fn get_min_tso(&self) -> pd_client::PdFuture<TimeStamp> {
+            let error = grpcio::Error::RpcFailure(grpcio::RpcStatus::new(self.status));
+            Box::pin(async { Err(error.into()) })
+        }
+        fn get_tso(&self) -> pd_client::PdFuture<TimeStamp> {
+            assert_eq!(self.status, grpcio::RpcStatusCode::UNIMPLEMENTED);
+            Box::pin(async { Ok(1000.into()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_backup_timestamp_falls_back_only_when_unimplemented() {
+        let pd = TimestampPd {
+            status: grpcio::RpcStatusCode::UNIMPLEMENTED,
+        };
+        assert_eq!(get_backup_ts_async(&pd).await.unwrap(), 1000);
+        let pd = TimestampPd {
+            status: grpcio::RpcStatusCode::UNAVAILABLE,
+        };
+        get_backup_ts_async(&pd)
+            .await
+            .expect_err("PD failures must not fall back to group 0");
+    }
+
+    #[tokio::test]
+    async fn test_backup_timestamp_wait_remains_cancellable() {
+        struct PendingPd;
+        impl security::GetSecurityManager for PendingPd {}
+        impl PdClient for PendingPd {
+            fn get_min_tso(&self) -> pd_client::PdFuture<TimeStamp> {
+                Box::pin(futures::future::pending())
+            }
+        }
+        tokio::time::timeout(Duration::from_millis(20), get_backup_ts_async(&PendingPd))
+            .await
+            .expect_err("timestamp selection must respect its enclosing deadline");
     }
 
     #[test]

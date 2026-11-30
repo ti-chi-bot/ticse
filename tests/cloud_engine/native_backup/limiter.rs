@@ -143,7 +143,7 @@ fn test_restore_keyspace_throughput_limit() {
         restore_keyspace::restore_keyspace(
             KEYSPACE_ID,
             KEYSPACE_ID,
-            &backup_name,
+            restore_keyspace::RestoreSource::BackupName(backup_name.to_owned()),
             None,
             s3fs.clone(),
             restore_config.clone(),
