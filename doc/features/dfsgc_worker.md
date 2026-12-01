@@ -33,12 +33,10 @@ alongside them. A restore to an old point in time may therefore need an SST that
 GC has already moved; see
 [Restoring an old restore point](#restoring-an-old-restore-point).
 
-Raft-group backup is not covered yet. After it lands, Store roots must also
-include the active export state and the file references in committed Raft
-entries that recovery or export still replays, and backup roots must include
-`raft_group_backup/*.meta` manifests through
-`native_br::raft_group_backup::collect_backup_references`. The corresponding
-TODOs are in `collect_dfs_gc_file_ids` and `RetainedRootCollector::collect`.
+Published Raft-log backup manifests under `raft_log_backup/` protect their
+SST references in this DFS namespace. Store roots for active export state
+and committed Raft entries that recovery or export still replays remain a
+TODO in `collect_dfs_gc_file_ids`.
 
 ## Run
 

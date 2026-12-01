@@ -398,10 +398,12 @@ conflicting references.
 
 ### Durable SST roots for DFS GC
 
-`gc::RetainedRootCollector` treats every existing packed manifest as retained.
-Packed roots retain their exact content bucket and object key; unpacked roots
-use the target cluster's rewritten IDs, including parent snapshots. Only
-unchanged nonempty ETags permit parsed-manifest cache reuse. Listing or metadata
+`gc::RetainedRootCollector` retains SSTs from packed and published Raft-log
+backup manifests. Packed roots retain their exact content bucket and object
+key; unpacked roots use the target cluster's rewritten IDs, including parent
+snapshots. Raft-log roots use canonical keys in the manifest's cluster
+namespace after its cluster ID is validated. Only unchanged nonempty ETags
+permit packed-manifest cache reuse. Listing or metadata
 errors abort the collection, and a failed collection must block the namespace's
 deletion round. Lightweight manifests are not roots: their complete file
 inventory requires WAL reconstruction, which this collector does not perform.

@@ -1196,6 +1196,20 @@ pub fn collect_store_wal_rlog_files(
     Ok(store_wal_rlog_files)
 }
 
+/// An incomplete listing can hide live SST references from DFS GC.
+pub(crate) fn check_backup_page_progress(
+    previous: &str,
+    has_more: bool,
+    next: Option<&str>,
+) -> Result<()> {
+    if (has_more && next.is_none()) || next.is_some_and(|next| next <= previous) {
+        return Err(Error::BackupError(
+            "incomplete or non-advancing backup listing".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// A backup object and the metadata accompanying its listing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DfsObject<T> {

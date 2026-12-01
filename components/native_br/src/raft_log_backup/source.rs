@@ -37,7 +37,7 @@ use txn_types::Key;
 
 use super::decode_error_source;
 use crate::{
-    common::DfsObject,
+    common::{DfsObject, check_backup_page_progress},
     error::{RaftLogBackupError, Result},
 };
 
@@ -155,9 +155,10 @@ impl<T: Dfs + ?Sized> BackupStorageExt for T {
             // LIST excludes its cursor. The bare ID sorts just before the .meta key.
             let mut cursor = Some(format!("{min_id:016x}"));
             while let Some(start) = cursor {
-                let (objects, _, next) = self
+                let (objects, has_more, next) = self
                     .list(&start, Some(RAFT_LOG_SEGMENT_META_PREFIX), Some(LIST_PAGE_SIZE))
                     .await?;
+                check_backup_page_progress(&start, has_more, next.as_deref())?;
                 for object in objects {
                     if let Some(id) = object.key.strip_prefix(&root).and_then(segment_meta_id) {
                         yield id;
@@ -172,6 +173,7 @@ impl<T: Dfs + ?Sized> BackupStorageExt for T {
         &self,
         opt: EnumerateBackupMetasOptions,
     ) -> impl Stream<Item = Result<DfsObject<BackupMetaRef>>> + Send + '_ {
+        let scan_all = matches!(opt, EnumerateBackupMetasOptions::All);
         let (prefix, start_after) = match opt {
             EnumerateBackupMetasOptions::All => (format!("{BACKUP_DIR}/"), String::new()),
             EnumerateBackupMetasOptions::Keyspace {
@@ -189,22 +191,36 @@ impl<T: Dfs + ?Sized> BackupStorageExt for T {
             (prefix, root, Some(start_after), page),
             move |(prefix, root, mut cursor, mut page)| async move {
                 loop {
-                    if let Some(manifest) = page.find_map(|object| {
-                        let name = object.key.strip_prefix(&root)?;
-                        Some(DfsObject {
-                            value: name.parse::<BackupMetaRef>().ok()?,
+                    for object in page.by_ref() {
+                        let parsed = object
+                            .key
+                            .strip_prefix(&root)
+                            .and_then(|name| Some((name, name.parse::<BackupMetaRef>().ok()?)));
+                        let Some((name, value)) = parsed else {
+                            // A full GC scan must not silently drop a potential SST root.
+                            if scan_all && object.key.ends_with(".meta") {
+                                return Err(RaftLogBackupError::InvalidArchive(format!(
+                                    "invalid Raft-log manifest name: {}",
+                                    object.key
+                                ))
+                                .into());
+                            }
+                            continue;
+                        };
+                        let manifest = DfsObject {
                             name: name.to_owned(),
                             last_modified: object.last_modified,
-                        })
-                    }) {
+                            value,
+                        };
                         return Ok(Some((manifest, (prefix, root, cursor, page))));
                     }
                     let Some(start) = cursor else {
                         return Ok(None);
                     };
-                    let (objects, _, next) = self
+                    let (objects, has_more, next) = self
                         .list(&start, Some(&prefix), Some(LIST_PAGE_SIZE))
                         .await?;
+                    check_backup_page_progress(&start, has_more, next.as_deref())?;
                     cursor = next;
                     page = objects.into_iter();
                 }

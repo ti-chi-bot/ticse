@@ -23,14 +23,22 @@ use std::{
 };
 
 use engine_traits::{GetObjectOptions, ListObjectContent};
-use futures::{StreamExt, stream};
+use futures::{StreamExt, TryStreamExt, stream};
 use kvengine::dfs::{Dfs, FileType};
 use kvenginepb::{ChangeSet, PackedBackup};
 use pd_client::PdClient;
 use protobuf::Message;
+use rfenginepb::RaftLogBackupMeta;
 use slog_global::info;
 
-use crate::error::{Error, Result};
+use crate::{
+    common::check_backup_page_progress,
+    error::{Error, Result},
+    raft_log_backup::{
+        BackupStorageExt, EnumerateBackupMetasOptions, SegmentMeta, archive_read_error,
+        collect_backup_references,
+    },
+};
 
 const LIST_PAGE_SIZE: u32 = 1_000;
 
@@ -59,13 +67,14 @@ impl CachedManifest {
     }
 }
 
-/// Collects every existing packed-backup manifest. Expiration belongs to the
-/// backup owner; this collector never infers expiration from age. Parsed roots
-/// are reused only when a nonempty ETag and listing metadata match.
+/// Collects SST roots from existing packed and Raft-log backup manifests.
+/// Expiration belongs to the backup owner. Cached packed roots are reused only
+/// when a nonempty ETag and listing metadata match.
 #[derive(Default)]
 pub struct RetainedRootCollector {
     namespace: Option<(String, String, u64)>,
     manifests: HashMap<String, CachedManifest>,
+    raft_log_manifest_count: usize,
 }
 
 impl RetainedRootCollector {
@@ -88,11 +97,6 @@ impl RetainedRootCollector {
                 "backup root collection needs a bucket and cluster ID",
             ));
         }
-        // TODO: After raft-group backup lands, also retain every
-        // `raft_group_backup/*.meta` manifest through
-        // `native_br::raft_group_backup::collect_backup_references`. This
-        // collector must validate each manifest's cluster ID itself because
-        // that API leaves identity checks to its caller.
         let cached = (self.namespace.as_ref() == Some(&namespace)).then_some(&self.manifests);
         let mut manifests = HashMap::new();
         let mut roots = HashSet::new();
@@ -102,7 +106,7 @@ impl RetainedRootCollector {
             let (objects, has_more, next_start_after) = dfs
                 .list(&start_after, Some(prefix), Some(LIST_PAGE_SIZE))
                 .await?;
-            check_page_progress(&start_after, has_more, next_start_after.as_deref())?;
+            check_backup_page_progress(&start_after, has_more, next_start_after.as_deref())?;
             let mut reads = stream::iter(objects.into_iter().filter(|o| o.key.ends_with(".meta")))
                 .map(|object| async move {
                     if let Some(hit) = cached.and_then(|cache| cache.get(&object.key)) {
@@ -138,28 +142,68 @@ impl RetainedRootCollector {
             let Some(next) = next_start_after else { break };
             start_after = next;
         }
+        let raft_log_backups = read_raft_log_backup_manifests(dfs, cluster_id, concurrency).await?;
+        if !raft_log_backups.is_empty() {
+            let segments = dfs
+                .enumerate_segment_metas(0)
+                .map_ok(|id| async move {
+                    SegmentMeta::read(dfs, id)
+                        .await
+                        .map_err(|source| archive_read_error(format!("segment {id}"), source))
+                })
+                .try_buffer_unordered(concurrency.get());
+            let references = collect_backup_references(&raft_log_backups, segments).await?;
+            roots.extend(
+                references
+                    .into_iter()
+                    .filter(|(file_type, _)| *file_type == FileType::Sst)
+                    .map(|(_, id)| local_sst(dfs, id)),
+            );
+        }
+
         // A failed scan never publishes partial cache contents. Removed manifests
         // disappear only after the complete replacement listing succeeds.
         self.namespace = Some(namespace);
         self.manifests = manifests;
+        self.raft_log_manifest_count = raft_log_backups.len();
         Ok(roots)
     }
 
-    /// Number of manifests read by the last successful collection.
+    /// Number of manifests found by the last successful collection.
     pub fn manifest_count(&self) -> usize {
-        self.manifests.len()
+        self.manifests.len() + self.raft_log_manifest_count
     }
+}
+
+async fn read_raft_log_backup_manifests(
+    dfs: &dyn Dfs,
+    cluster_id: u64,
+    concurrency: NonZeroUsize,
+) -> Result<Vec<RaftLogBackupMeta>> {
+    dfs.enumerate_backup_metas(EnumerateBackupMetasOptions::All)
+        .map_ok(|manifest| async move {
+            let backup = dfs.read_backup_meta(&manifest.value).await?;
+            if backup.cluster_id != cluster_id {
+                return Err(invalid(format!(
+                    "{}: Raft-log backup cluster ID {} does not match {cluster_id}",
+                    manifest.name, backup.cluster_id
+                )));
+            }
+            if backup.regions.is_empty() {
+                return Err(invalid(format!(
+                    "{}: Raft-log backup has no Regions",
+                    manifest.name
+                )));
+            }
+            Ok(backup)
+        })
+        .try_buffer_unordered(concurrency.get())
+        .try_collect()
+        .await
 }
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::BackupError(format!("DFS GC retained roots: {}", message.into()))
-}
-
-fn check_page_progress(previous: &str, has_more: bool, next: Option<&str>) -> Result<()> {
-    if (has_more && next.is_none()) || next.is_some_and(|next| next <= previous) {
-        return Err(invalid("incomplete or non-advancing backup listing"));
-    }
-    Ok(())
 }
 
 fn known_fields(message: &impl Message) -> Result<()> {
@@ -360,8 +404,8 @@ mod tests {
         assert!(!cached.matches(&object));
         object.etag.clear();
         assert!(!cached.matches(&object));
-        check_page_progress("previous", true, None).unwrap_err();
-        check_page_progress("previous", true, Some("previous")).unwrap_err();
+        check_backup_page_progress("previous", true, None).unwrap_err();
+        check_backup_page_progress("previous", true, Some("previous")).unwrap_err();
     }
 }
 
