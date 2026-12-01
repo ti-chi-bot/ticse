@@ -241,7 +241,9 @@ impl Worker {
             let timeout = self.config.round_timeout.0;
             // A timed-out round is dropped before it advances history or,
             // after that, part way through reclaiming; both are safe to retry.
-            let result = match runtime.block_on(tokio::time::timeout(timeout, self.round())) {
+            let round_result =
+                runtime.block_on(async { tokio::time::timeout(timeout, self.round()).await });
+            let result = match round_result {
                 Ok(Ok(summary)) => {
                     summary.publish();
                     if summary.delete_errors == 0 {
