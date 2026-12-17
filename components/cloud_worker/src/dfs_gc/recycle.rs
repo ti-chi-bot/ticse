@@ -14,7 +14,7 @@
 
 //! The recycle path of DFS GC.
 //!
-//! A reclaimed SST moves from `<prefix>/<rest>` to
+//! A reclaimed object moves from `<prefix>/<rest>` to
 //! `<prefix>/gc_deleted/<rest>`. The recycle key keeps the original location,
 //! so restoring needs no index. A bucket lifecycle rule on the recycle path
 //! performs the final delete.
@@ -23,7 +23,9 @@ use std::num::NonZeroUsize;
 
 use anyhow::{Context, Result, ensure};
 use futures::{StreamExt, stream};
-use kvengine::dfs::{Dfs, FileType, Tagging, try_parse_sst_file_id};
+use kvengine::dfs::{Dfs, FileType, Tagging};
+
+use super::state::FileId;
 
 /// Directory under the cluster prefix that holds recycled objects. It cannot
 /// collide with an SST directory, whose name is two hex digits.
@@ -45,7 +47,23 @@ pub fn original_key(prefix: &str, recycle_key: &str) -> Option<String> {
     Some(format!("{prefix}/{rest}"))
 }
 
-/// What [`restore_recycled`] did with the SSTs in the recycle path.
+/// Accept only canonical keys. Backup copies and other metadata may have
+/// the same file name as an object in the live namespace.
+pub fn canonical_file(dfs: &dyn Dfs, key: &str) -> Option<FileId> {
+    let (name, suffix) = key.rsplit_once('/')?.1.rsplit_once('.')?;
+    let kind = [
+        FileType::Sst,
+        FileType::RaftLogSegment,
+        FileType::RaftLogSegmentMeta,
+    ]
+    .iter()
+    .copied()
+    .find(|kind| kind.suffix() == suffix)?;
+    let id = u64::from_str_radix(name, 16).ok()?;
+    (dfs.file_key(id, kind) == key).then_some((kind, id))
+}
+
+/// What [`restore_recycled`] did with the objects in the recycle path.
 #[derive(Debug, Default, PartialEq)]
 pub struct RestoreSummary {
     /// Copied back to their original keys.
@@ -54,8 +72,8 @@ pub struct RestoreSummary {
     pub skipped: u64,
 }
 
-/// Copies every SST in the recycle path back to its original key, for
-/// recovery after GC moved a file that was still in use.
+/// Copies every managed object in the recycle path back to its original key,
+/// for recovery after GC moved a file that was still in use.
 ///
 /// An original key that already holds an object is skipped, so repeating the
 /// restore is safe. Restoring an object that nothing uses is also safe: it
@@ -84,11 +102,8 @@ pub async fn restore_recycled(dfs: &dyn Dfs, concurrency: NonZeroUsize) -> Resul
         );
         let mut restores = stream::iter(objects)
             .map(|recycled| async move {
-                // Only SSTs moved here by GC are restored; anything else in
-                // the recycle path is not ours to place.
-                let Some(original) = try_parse_sst_file_id(&recycled.key)
-                    .map(|(id, _)| dfs.file_key(id, FileType::Sst))
-                    .filter(|key| original_key(prefix, &recycled.key).as_ref() == Some(key))
+                let Some(original) = original_key(prefix, &recycled.key)
+                    .filter(|key| canonical_file(dfs, key).is_some())
                 else {
                     return Ok(None);
                 };

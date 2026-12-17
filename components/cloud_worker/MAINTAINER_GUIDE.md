@@ -1570,9 +1570,9 @@ Candidate history is kept only in memory, so nothing but the deployment makes
 GC single-instance, and a restart times every object again. This is safe
 because each process observes a full grace period on its own and a move is
 idempotent. `dfs-gc.mode` is `dryrun` by default. In `move` mode GC copies an
-eligible SST to the recycle path and then deletes the original;
+eligible SST or Raft-log segment object to the recycle path and then deletes the original;
 [`restore_recycled`](src/dfs_gc/recycle.rs) is the inverse and backs
-`cse-ctl dfs-gc-restore`. In `delete` mode GC deletes the SST without a copy.
+`cse-ctl dfs-gc-restore`. In `delete` mode GC deletes the object without a copy.
 Lightweight backups are not roots, so GC also runs while they are taken. See
 [DFS GC](../../doc/features/dfsgc_worker.md).
 

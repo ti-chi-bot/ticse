@@ -1,20 +1,20 @@
 # DFS GC
 
-DFS GC reclaims ordinary row SST objects in one CSE DFS namespace. The code is
+DFS GC reclaims row SSTs and Raft-log segment data and metadata in one CSE DFS namespace. The code is
 `cloud_worker::dfs_gc`. It runs on a dedicated thread of the long-running TiBR
 worker (`tikv-worker`) when `[dfs-gc] enabled` is set; every other worker
 deployment keeps it disabled. It shares that process's PD client, security
 manager, and DFS, and also its failure domain: a panic in DFS GC exits TiBR.
 
-`dfs-gc.mode` selects what DFS GC does with an SST that stayed unreferenced for
+`dfs-gc.mode` selects what DFS GC does with an object that stayed unreferenced for
 the grace period:
 
 - `dryrun` (the default) only records candidates.
-- `move` moves the SST to the recycle path `<prefix>/gc_deleted/`, and a bucket
+- `move` moves the object to the recycle path `<prefix>/gc_deleted/`, and a bucket
   lifecycle rule on that path deletes it later. If a bug ever moves a file that
   is still in use, readers fail on the missing key while the data can still be
   restored.
-- `delete` deletes the SST. Nothing can restore it, so use this mode only after
+- `delete` deletes the object. Nothing can restore it, so use this mode only after
   `move` has run long enough to trust root collection.
 
 The process reuses `/kvengine/files` on every TiKV store discovered through PD.
@@ -34,7 +34,12 @@ GC has already moved; see
 [Restoring an old restore point](#restoring-an-old-restore-point).
 
 Published Raft-log backup manifests under `raft_log_backup/` protect their
-SST references in this DFS namespace. Store roots for active export state
+SST references in this DFS namespace. GC retains every SegmentMeta from the
+oldest initial snapshot onward and all data segments those publications reference.
+An inline initial snapshot retains all publications. Without a Raft-log manifest,
+GC skips both segment types and resets their candidate history. SST GC continues.
+Data uploaded before its metadata becomes visible relies on the same minimum
+age and grace period as other in-flight writes. Store roots for active export state
 and committed Raft entries that recovery or export still replays remain a
 TODO in `collect_dfs_gc_file_ids`.
 
@@ -78,7 +83,7 @@ candidates.
 Before setting `mode = "move"`:
 
 - run `dryrun` for longer than `zero-ref-grace` and check that
-  `rereferenced_objects_total{state="eligible"}` stayed at zero. Every such SST
+  `rereferenced_objects_total{state="eligible"}` stayed at zero. Every such object
   would have been moved while a root still needed it;
 - make sure `cse-ctl archive` does not run in the namespace. It reads, at their
   original keys, the SSTs that one daily backup holds and the next one dropped,
@@ -115,19 +120,22 @@ metrics. Gauges describe the last completed round; counters accumulate.
   by retained backups), and the unreferenced `too_young`, `candidate`, and
   `eligible`. These five states add up to every canonical SST. `recycled`
   counts the SSTs in the recycle path that have not expired yet.
-- `unreferenced_bytes{age}` and `oldest_candidate_age_seconds` show the backlog
+- `raft_log_objects{kind,state}` and `raft_log_bytes{kind,state}` split canonical
+  `segment` and `segment_meta` objects into `skipped`, `retained`, `too_young`,
+  `candidate` and `eligible`. Summing over states gives the inventory by kind.
+- `unreferenced_bytes{age}` and `oldest_candidate_age_seconds` show the SST backlog
   by time since an object first lost all roots; in `dryrun` mode this is the
   reclaimable amount.
-- `rereferenced_objects_total{state}` counts the SSTs that were unreferenced in
+- `rereferenced_objects_total{state}` counts the objects that were unreferenced in
   the previous complete round and are referenced now. `candidate` ones were
   still within the grace period in that round: a file published late, such as
   a compaction result, or a peer that one scan missed. `eligible` ones had
   passed the grace period, so root collection missed a file in use; each round
-  logs a sample of them. In `move` and `delete` mode an eligible SST is reclaimed in the round
+  logs a sample of them. In `move` and `delete` mode an eligible object is reclaimed in the round
   that finds it eligible, so this state is mainly a `dryrun` signal.
 - `deleted_objects_total`, `deleted_bytes_total`, and
   `delete_failures_total{reason}` (the failed step, `copy` or `delete`) report
-  the SSTs removed from their original keys, by a move or a delete.
+  all objects removed from their original keys, by a move or a delete.
 - `roots{source}`, `stores`, and `enabled{mode}` describe the root inventory
   and the mode.
 
@@ -181,7 +189,8 @@ namespace, raise `round-timeout` until rounds stop ending with `timeout`;
 `round_duration_seconds{phase="listing"}` shows how long a listing takes. The
 history-reset gap grows with `round-timeout`.
 
-Only canonical `<prefix>/<hash>/<16-hex-id>.sst` keys are candidates. Objects
+Only canonical SST, RaftLogSegment and RaftLogSegmentMeta keys are candidates.
+History is keyed by file type and ID. Objects
 younger than `min-object-age` are ignored. An absent object must appear in at
 least two complete rounds, separated by at least `round-interval`, and remain
 unreferenced for `zero-ref-grace`. Becoming referenced again, disappearing from
@@ -204,14 +213,14 @@ original object's creation.
 The delete is unconditional. A key rewritten between two rounds starts a new
 grace period, because its modification time changes. A key rewritten after the
 last listing of a round is deleted with that round; the copy made just before
-holds its content. Published SST identities must remain immutable; an old file
+holds its content. Published object identities must remain immutable; an old file
 cannot be made live again merely by copying or retagging the same key.
 
-In `delete` mode the copy is skipped: an eligible SST is deleted at its original
+In `delete` mode the copy is skipped: an eligible object is deleted at its original
 key under the same eligibility rules. A failed delete stops the round in both
 modes.
 
-Every round also checks the recycle path. A referenced SST that is missing at
+Every round also checks the recycle path. A referenced object that is missing at
 its original key and present in the recycle path fails the round with
 `recycled_in_use` and halts GC: root collection missed a file in use, so no
 candidate can be trusted. Every later round fails with the same result until
@@ -223,25 +232,25 @@ Disable the old DFS GC tagging loop in a namespace before enabling moves; it
 does not read backup manifests. Keep the `deleted=true` lifecycle rule: other
 file types still rely on it.
 
-Archived packages, lightweight backup manifests, WAL, Raft segments, blobs,
-columnar files and vector/FTS files are outside this SST reclamation scope; DFS
+Archived packages, lightweight backup manifests, WAL, blobs,
+columnar files and vector/FTS files are outside this reclamation scope; DFS
 GC never moves them.
 
-## Recovering a wrongly moved SST
+## Recovering a wrongly moved object
 
 1. Disable the lifecycle rule on `<prefix>/gc_deleted/` first, so that nothing
    else expires.
 2. Stop further moves: set `mode = "dryrun"` or `enabled = false` and restart
    the worker.
 3. Run `cse-ctl dfs-gc-restore --config <worker config>`. It copies every
-   recycled SST whose original key is empty back to that key. Restoring more
+   recycled object whose original key is empty back to that key. Restoring more
    than necessary is safe: an unused object becomes a candidate again and waits
    another grace period.
 4. Confirm that reads recover, and find the cause before re-enabling moves and
    the lifecycle rule.
 
 A wrong move is noticed only if something reads the file within the recycle
-retention. An SST removed in `delete` mode cannot be recovered this way.
+retention. An object removed in `delete` mode cannot be recovered this way.
 
 ## Restoring an old restore point
 

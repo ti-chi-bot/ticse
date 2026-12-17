@@ -8556,7 +8556,7 @@ def CloudWorkerDfsGc() -> RowPanel:
         [
             graph_panel(
                 title="DFS GC Reclaimed",
-                description="SST bytes and objects removed from their original "
+                description="Bytes and objects removed from their original "
                 "keys: moved to the recycle path, or deleted in delete mode",
                 yaxes=yaxes(left_format=UNITS.BYTES_IEC, right_format=UNITS.SHORT),
                 series_overrides=[series_override("objects", yaxis=2)],
@@ -8583,7 +8583,7 @@ def CloudWorkerDfsGc() -> RowPanel:
             ),
             graph_panel(
                 title="DFS GC Reclaim Failures",
-                description="SSTs that DFS GC failed to move or delete, by the "
+                description="Objects that DFS GC failed to move or delete, by the "
                 "failed step: copy or delete. A failed delete stops the round",
                 yaxes=yaxes(left_format=UNITS.SHORT),
                 targets=[
@@ -8633,6 +8633,34 @@ def CloudWorkerDfsGc() -> RowPanel:
                     ),
                 ],
             ),
+        ]
+    )
+    layout.row(
+        [
+            graph_panel(
+                title=f"DFS GC Raft Log {title}",
+                description="Segment data and metadata listed in the last completed "
+                "round by GC state. Without a published Raft-log backup manifest "
+                "all segments are skipped.",
+                yaxes=yaxes(left_format=unit),
+                stack=True,
+                fill=1,
+                targets=[
+                    target(
+                        expr=expr_sum(
+                            metric,
+                            label_selectors=selectors,
+                            by_labels=["kind", "state"],
+                            skip_default_instance=True,
+                        ),
+                        legend_format="{{kind}} {{state}}",
+                    ),
+                ],
+            )
+            for title, metric, unit in [
+                ("Bytes", "tikv_worker_dfs_gc_raft_log_bytes", UNITS.BYTES_IEC),
+                ("Objects", "tikv_worker_dfs_gc_raft_log_objects", UNITS.SHORT),
+            ]
         ]
     )
     return layout.row_panel

@@ -252,7 +252,7 @@ pub enum Commands {
     PackedBackupDumper(PackedBackupDumperArgs),
     /// Scan and mark the unused DFS files as deleted.
     DfsGc(DfsGcArgs),
-    /// Copy the SSTs that DFS GC moved to the recycle path back to their
+    /// Copy the objects that DFS GC moved to the recycle path back to their
     /// original keys.
     DfsGcRestore(DfsGcRestoreArgs),
     /// Unsafely recover the cluster by directly modifying the data on the raft

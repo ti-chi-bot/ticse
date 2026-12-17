@@ -12,12 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! DFS GC for ordinary SST objects in one CSE namespace.
+//! DFS GC for SSTs and Raft-log segments in one CSE namespace.
 //!
 //! The loop runs on a dedicated thread of the TiBR worker process when
 //! `[dfs-gc] enabled` is set. Every other worker deployment leaves it disabled.
 //!
-//! [`DfsGcMode`] selects what happens to an SST that stayed unreferenced for
+//! [`DfsGcMode`] selects what happens to an object that stayed unreferenced for
 //! the grace period. `move` puts it in the recycle path `<prefix>/gc_deleted/`,
 //! where a bucket lifecycle rule expires it later; until then
 //! [`restore_recycled`] can put it back. `delete` removes it for good under
@@ -40,7 +40,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use chrono::{DateTime, Utc};
 use futures::{StreamExt, TryStreamExt, stream};
-use kvengine::dfs::{self, DFSConfig, Dfs, FileType, Tagging, try_parse_sst_file_id};
+use kvengine::dfs::{self, DFSConfig, Dfs, FileType, Tagging};
 use kvproto::metapb::Store;
 use native_br::gc::RetainedRootCollector;
 use pd_client::{PdClient, util::get_all_stores_except_tiflash_async};
@@ -51,8 +51,8 @@ use tikv_util::{config::ReadableDuration, sys::thread::StdThreadBuildWrapper};
 pub use self::recycle::{RestoreSummary, restore_recycled};
 use self::{
     metrics::*,
-    recycle::{original_key, recycle_key},
-    state::{Object, State},
+    recycle::{canonical_file, original_key, recycle_key},
+    state::{FileId, Object, State},
 };
 use crate::worker_limiter::WorkerLifecycle;
 
@@ -67,16 +67,17 @@ const READY_SAMPLE_SIZE: usize = 20;
 /// unless this many of them follow each other.
 const MAX_CONSECUTIVE_COPY_FAILURES: u64 = 100;
 
-/// What DFS GC does with an SST that stayed unreferenced for the grace period.
+/// What DFS GC does with an object that stayed unreferenced for the grace
+/// period.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DfsGcMode {
     /// Only record candidates.
     #[default]
     Dryrun,
-    /// Copy the SST to the recycle path, then delete the original.
+    /// Copy the object to the recycle path, then delete the original.
     Move,
-    /// Delete the SST. Nothing can restore it.
+    /// Delete the object. Nothing can restore it.
     Delete,
 }
 
@@ -190,7 +191,7 @@ struct Worker {
     bucket: String,
     state: State,
     backups: RetainedRootCollector,
-    /// Set once a referenced SST was found only in the recycle path. Root
+    /// Set once a referenced object was found only in the recycle path. Root
     /// collection missed a file in use, so no candidate can be trusted: every
     /// later round fails until the worker restarts.
     halted: bool,
@@ -304,8 +305,9 @@ impl Worker {
             .await
             .map_err(|e| (Stage::BackupRoots, e.into()))?;
         summary.backup_manifests = self.backups.manifest_count();
-        summary.backup_sst_roots = durable.len();
+        summary.backup_sst_roots = durable.ssts.len();
         let durable_keys: HashSet<&str> = durable
+            .ssts
             .iter()
             .filter(|root| root.bucket == self.bucket)
             .map(|root| root.key.as_str())
@@ -313,7 +315,13 @@ impl Worker {
         observe_phase("backup_roots", &mut phase);
 
         let (absent, recycled_roots) = self
-            .list_inventory(started, &live, &durable_keys, &mut summary)
+            .list_inventory(
+                started,
+                &live,
+                &durable_keys,
+                durable.segments.as_ref(),
+                &mut summary,
+            )
             .await
             .map_err(|e| (Stage::Listing, e))?;
         observe_phase("listing", &mut phase);
@@ -330,14 +338,14 @@ impl Worker {
             return Err((
                 Stage::RecycledInUse,
                 anyhow!(
-                    "referenced SST {key} exists only in the recycle path; DFS GC is halted, \
+                    "referenced object {key} exists only in the recycle path; DFS GC is halted, \
                      restore it and restart the worker"
                 ),
             ));
         }
         // A DFS prefix that belongs to another cluster shows every SST as
         // unreferenced. Best effort: file IDs of two clusters can coincide.
-        if summary.store_ref.objects == 0 && !absent.is_empty() {
+        if summary.store_ref.objects == 0 && absent.keys().any(|(kind, _)| *kind == FileType::Sst) {
             return Err((
                 Stage::NamespaceMismatch,
                 anyhow!(
@@ -361,7 +369,7 @@ impl Worker {
         let ready_sample: Vec<String> = ready
             .iter()
             .take(READY_SAMPLE_SIZE)
-            .map(|id| self.dfs.file_key(*id, FileType::Sst))
+            .map(|&(kind, id)| self.dfs.file_key(id, kind))
             .collect();
         info!("DFS GC round complete"; "summary" => ?summary, "mode" => self.config.mode.as_str(),
             "ready_sample" => ?ready_sample);
@@ -379,7 +387,7 @@ impl Worker {
             .with_label_values(&["eligible"])
             .inc_by(summary.rereferenced_eligible);
         if summary.rereferenced_eligible > 0 {
-            error!("SSTs that DFS GC found eligible are referenced again; root collection \
+            error!("Objects that DFS GC found eligible are referenced again; root collection \
                     missed them for the whole grace period";
                 "count" => summary.rereferenced_eligible,
                 "sample" => ?summary.rereferenced_eligible_sample);
@@ -421,16 +429,17 @@ impl Worker {
         Ok((roots.into_iter().flatten().collect(), topology))
     }
 
-    /// Lists the whole namespace and classifies every canonical SST. Returns
-    /// the old enough unreferenced ones by file ID, and the original keys of
-    /// recycled SSTs that a root references.
+    /// Lists the whole namespace and classifies canonical SSTs and segments.
+    /// Returns the old enough unreferenced ones by file ID, and the
+    /// original keys of recycled objects that a root references.
     async fn list_inventory(
         &self,
         started: DateTime<Utc>,
         live: &HashSet<u64>,
         durable_keys: &HashSet<&str>,
+        segments: Option<&HashSet<FileId>>,
         summary: &mut RoundSummary,
-    ) -> Result<(BTreeMap<u64, Object>, Vec<String>)> {
+    ) -> Result<(BTreeMap<FileId, Object>, Vec<String>)> {
         let old_before = started - chrono::Duration::from_std(self.config.min_object_age.0)?;
         let grace = chrono::Duration::from_std(self.config.zero_ref_grace.0)?;
         let last_completed_at = self.state.last_completed_at;
@@ -446,29 +455,42 @@ impl Worker {
             );
             for listed in objects {
                 summary.scanned += 1;
-                let Some((id, FileType::Sst)) = try_parse_sst_file_id(&listed.key) else {
+                let original = original_key(&prefix, &listed.key);
+                let key = original.as_deref().unwrap_or(&listed.key);
+                let Some(file @ (kind, id)) = canonical_file(self.dfs.as_ref(), key) else {
                     continue;
                 };
-                // A filename match is insufficient: never sweep packed/task copies or
-                // another namespace with the same numeric ID.
-                let canonical = self.dfs.file_key(id, FileType::Sst);
-                if listed.key != canonical {
-                    if original_key(&prefix, &listed.key).as_deref() == Some(canonical.as_str()) {
-                        summary.recycled.add(listed.size);
-                        if live.contains(&id) || durable_keys.contains(canonical.as_str()) {
-                            recycled_roots.push(canonical);
+                let store_ref = kind == FileType::Sst && live.contains(&id);
+                let referenced = if kind == FileType::Sst {
+                    store_ref || durable_keys.contains(key)
+                } else {
+                    let Some(roots) = segments else {
+                        // No published manifest: discard prior segment history as well.
+                        if original.is_none() {
+                            summary.raft_log(kind).skipped.add(listed.size);
                         }
+                        continue;
+                    };
+                    roots.contains(&file)
+                };
+                if let Some(original) = original {
+                    if kind == FileType::Sst {
+                        summary.recycled.add(listed.size);
+                    }
+                    if referenced {
+                        recycled_roots.push(original);
                     }
                     continue;
                 }
-                let store_ref = live.contains(&id);
-                if store_ref || durable_keys.contains(listed.key.as_str()) {
+                if referenced {
                     if store_ref {
                         summary.store_ref.add(listed.size);
-                    } else {
+                    } else if kind == FileType::Sst {
                         summary.backup_only_ref.add(listed.size);
+                    } else {
+                        summary.raft_log(kind).retained.add(listed.size);
                     }
-                    if let Some(candidate) = self.state.candidates.get(&id) {
+                    if let Some(candidate) = self.state.candidates.get(&file) {
                         // Whether the previous complete round found it eligible.
                         let eligible = last_completed_at
                             .is_some_and(|last| last - candidate.first_zero_ref >= grace);
@@ -480,7 +502,11 @@ impl Worker {
                     .with_context(|| format!("invalid modification time for {}", listed.key))?
                     .into();
                 if modified > old_before {
-                    summary.too_young.add(listed.size);
+                    if kind == FileType::Sst {
+                        summary.too_young.add(listed.size);
+                    } else {
+                        summary.raft_log(kind).too_young.add(listed.size);
+                    }
                     continue;
                 }
                 let object = Object {
@@ -488,7 +514,7 @@ impl Worker {
                     size: listed.size,
                 };
                 ensure!(
-                    absent.insert(id, object).is_none(),
+                    absent.insert(file, object).is_none(),
                     "DFS listing repeated an object"
                 );
             }
@@ -512,7 +538,7 @@ impl Worker {
         Ok(())
     }
 
-    /// Returns a referenced SST that is missing at its original key and left
+    /// Returns a referenced object that is missing at its original key and left
     /// only in the recycle path, if any. Such a file was moved while in use,
     /// so the round must not move anything else.
     ///
@@ -537,8 +563,8 @@ impl Worker {
     fn advance_history(
         &mut self,
         started: DateTime<Utc>,
-        absent: BTreeMap<u64, Object>,
-    ) -> Result<Vec<u64>> {
+        absent: BTreeMap<FileId, Object>,
+    ) -> Result<Vec<FileId>> {
         let round_interval = self.config.round_interval.0;
         // Complete rounds start at most `round_interval + round_timeout`
         // apart. One missed round keeps the history, with an interval of
@@ -559,14 +585,14 @@ impl Worker {
     /// recycle path in `move` mode, deleted in `delete` mode. An object that
     /// fails keeps its original and remains a candidate for a later round; a
     /// copy left in the recycle path expires on its own.
-    async fn reclaim(&self, ready: &[u64], summary: &mut RoundSummary) {
+    async fn reclaim(&self, ready: &[FileId], summary: &mut RoundSummary) {
         let candidates = &self.state.candidates;
         let mut consecutive_copy_failures = 0;
         let mut outcomes = stream::iter(ready)
-            .map(|id| async move {
-                let key = self.dfs.file_key(*id, FileType::Sst);
+            .map(|file @ &(kind, id)| async move {
+                let key = self.dfs.file_key(id, kind);
                 let outcome = self.reclaim_object(&key).await;
-                (key, candidates[id].object.size, outcome)
+                (key, candidates[file].object.size, outcome)
             })
             .buffer_unordered(self.config.concurrency);
         while let Some((key, size, outcome)) = outcomes.next().await {
@@ -675,7 +701,7 @@ enum Stage {
     /// the DFS prefix does not belong to this PD cluster.
     NamespaceMismatch,
     TopologyChanged,
-    /// A referenced SST exists only in the recycle path. GC halts and needs
+    /// A referenced object exists only in the recycle path. GC halts and needs
     /// an operator: restore the recycled objects, then restart the worker.
     RecycledInUse,
 }
@@ -714,6 +740,16 @@ impl Usage {
     }
 }
 
+/// Segment inventory includes objects awaiting the first backup manifest.
+#[derive(Debug, Default)]
+struct RaftLogUsage {
+    skipped: Usage,
+    retained: Usage,
+    too_young: Usage,
+    candidate: Usage,
+    eligible: Usage,
+}
+
 /// Upper bounds of the unreferenced-age buckets, in hours.
 const UNREFERENCED_AGE_BUCKETS: [(&str, i64); 4] = [
     ("lt_1d", 24),
@@ -730,6 +766,8 @@ struct RoundSummary {
     backup_manifests: usize,
     backup_sst_roots: usize,
     scanned: u64,
+    segment: RaftLogUsage,
+    segment_meta: RaftLogUsage,
     /// Referenced by a Store root, whether or not a backup also references it.
     store_ref: Usage,
     /// Referenced only by retained backups.
@@ -758,6 +796,14 @@ struct RoundSummary {
 }
 
 impl RoundSummary {
+    fn raft_log(&mut self, kind: FileType) -> &mut RaftLogUsage {
+        match kind {
+            FileType::RaftLogSegment => &mut self.segment,
+            FileType::RaftLogSegmentMeta => &mut self.segment_meta,
+            _ => unreachable!("expected a Raft-log segment or its metadata"),
+        }
+    }
+
     fn record_rereferenced(&mut self, key: String, eligible: bool) {
         if !eligible {
             self.rereferenced_candidates += 1;
@@ -769,11 +815,21 @@ impl RoundSummary {
         }
     }
 
-    fn record_candidates(&mut self, state: &State, ready: &[u64], now: DateTime<Utc>) {
-        let ready: HashSet<u64> = ready.iter().copied().collect();
+    fn record_candidates(&mut self, state: &State, ready: &[FileId], now: DateTime<Utc>) {
+        let ready: HashSet<FileId> = ready.iter().copied().collect();
         for (id, candidate) in &state.candidates {
             let size = candidate.object.size;
-            if ready.contains(id) {
+            let eligible = ready.contains(id);
+            if id.0 != FileType::Sst {
+                let usage = self.raft_log(id.0);
+                if eligible {
+                    usage.eligible.add(size);
+                } else {
+                    usage.candidate.add(size);
+                }
+                continue;
+            }
+            if eligible {
                 self.eligible.add(size);
             } else {
                 self.candidate.add(size);
@@ -789,6 +845,25 @@ impl RoundSummary {
     }
 
     fn publish(&self) {
+        for (kind, stats) in [
+            ("segment", &self.segment),
+            ("segment_meta", &self.segment_meta),
+        ] {
+            for (state, usage) in [
+                ("skipped", stats.skipped),
+                ("retained", stats.retained),
+                ("too_young", stats.too_young),
+                ("candidate", stats.candidate),
+                ("eligible", stats.eligible),
+            ] {
+                DFS_GC_RAFT_LOG_OBJECTS
+                    .with_label_values(&[kind, state])
+                    .set(usage.objects as i64);
+                DFS_GC_RAFT_LOG_BYTES
+                    .with_label_values(&[kind, state])
+                    .set(usage.bytes as i64);
+            }
+        }
         for (state, usage) in [
             ("store_ref", self.store_ref),
             ("backup_only_ref", self.backup_only_ref),

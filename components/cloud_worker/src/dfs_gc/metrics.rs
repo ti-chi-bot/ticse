@@ -55,6 +55,18 @@ lazy_static! {
         &["state"]
     )
     .unwrap();
+    pub static ref DFS_GC_RAFT_LOG_OBJECTS: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_worker_dfs_gc_raft_log_objects",
+        "Raft-log segment data and metadata objects listed in the last completed round",
+        &["kind", "state"]
+    )
+    .unwrap();
+    pub static ref DFS_GC_RAFT_LOG_BYTES: IntGaugeVec = register_int_gauge_vec!(
+        "tikv_worker_dfs_gc_raft_log_bytes",
+        "Bytes of the objects counted by tikv_worker_dfs_gc_raft_log_objects",
+        &["kind", "state"]
+    )
+    .unwrap();
     pub static ref DFS_GC_ROOTS: IntGaugeVec = register_int_gauge_vec!(
         "tikv_worker_dfs_gc_roots",
         "Root inventory size in the last completed round by source",
@@ -79,23 +91,23 @@ lazy_static! {
     .unwrap();
     pub static ref DFS_GC_REREFERENCED_OBJECTS: IntCounterVec = register_int_counter_vec!(
         "tikv_worker_dfs_gc_rereferenced_objects_total",
-        "Candidate SSTs that a root references again, by their state in the previous complete round: `candidate` or `eligible`",
+        "Candidate objects that a root references again, by their state in the previous complete round: `candidate` or `eligible`",
         &["state"]
     )
     .unwrap();
     pub static ref DFS_GC_DELETED_OBJECTS: IntCounter = register_int_counter!(
         "tikv_worker_dfs_gc_deleted_objects_total",
-        "SST objects removed from their original keys by DFS GC: moved to the recycle path, or deleted in delete mode"
+        "Objects removed from their original keys by DFS GC: moved to the recycle path, or deleted in delete mode"
     )
     .unwrap();
     pub static ref DFS_GC_DELETED_BYTES: IntCounter = register_int_counter!(
         "tikv_worker_dfs_gc_deleted_bytes_total",
-        "Bytes of the SST objects counted by tikv_worker_dfs_gc_deleted_objects_total"
+        "Bytes of the objects counted by tikv_worker_dfs_gc_deleted_objects_total"
     )
     .unwrap();
     pub static ref DFS_GC_DELETE_FAILURES: IntCounterVec = register_int_counter_vec!(
         "tikv_worker_dfs_gc_delete_failures_total",
-        "SST objects DFS GC failed to move or delete, by the failed step: `copy` or `delete`",
+        "Objects DFS GC failed to move or delete, by the failed step: `copy` or `delete`",
         &["reason"]
     )
     .unwrap();

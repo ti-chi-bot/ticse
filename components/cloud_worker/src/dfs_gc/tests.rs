@@ -27,7 +27,7 @@ use hyper::{
     Body, Response, StatusCode,
     service::{make_service_fn, service_fn},
 };
-use kvengine::dfs::{self, Options, Tagging};
+use kvengine::dfs::{self, Options, Tagging, try_parse_sst_file_id};
 use pd_client::PdFuture;
 use security::GetSecurityManager;
 
@@ -276,7 +276,7 @@ fn worker(dfs: Arc<TestDfs>, store: Store, change_topology: bool) -> Worker {
                 },
                 first_zero_ref: Utc::now() - chrono::Duration::days(4),
             };
-            Some((id, candidate))
+            Some(((FileType::Sst, id), candidate))
         })
         .collect();
     Worker {
@@ -394,7 +394,7 @@ async fn test_failed_copy_keeps_the_original_and_its_candidate() {
     assert_eq!(summary.delete_errors, 1);
     assert!(dfs.deletes.lock().unwrap().is_empty());
     assert_eq!(dfs.keys(), before);
-    assert!(worker.state.candidates.contains_key(&11));
+    assert!(worker.state.candidates.contains_key(&(FileType::Sst, 11)));
 }
 
 #[tokio::test]
@@ -455,7 +455,7 @@ async fn test_failed_delete_stops_copying_more_candidates() {
     assert_eq!(dfs.copies.lock().unwrap().len(), 1);
     for (id, original) in (11..).zip(originals) {
         assert!(dfs.keys().contains(&original.key));
-        assert!(worker.state.candidates.contains_key(&id));
+        assert!(worker.state.candidates.contains_key(&(FileType::Sst, id)));
     }
 }
 
@@ -473,7 +473,7 @@ async fn test_rewritten_object_starts_a_new_grace_period() {
     worker.round().await.unwrap();
     assert!(dfs.copies.lock().unwrap().is_empty());
     assert!(dfs.deletes.lock().unwrap().is_empty());
-    let candidate = &worker.state.candidates[&11];
+    let candidate = &worker.state.candidates[&(FileType::Sst, 11)];
     assert_eq!(candidate.object.modified, rewritten);
     assert!(Utc::now() - candidate.first_zero_ref < chrono::Duration::minutes(1));
 }
@@ -700,8 +700,12 @@ async fn test_candidate_referenced_again_is_reported_by_its_state() {
     // The previous round, two hours ago, found 11 eligible. 12 had been a
     // candidate for a day, and 13 was one hour short of the grace period.
     for (id, unreferenced_for) in [(12, 24), (13, 73)] {
-        worker.state.candidates.get_mut(&id).unwrap().first_zero_ref =
-            Utc::now() - chrono::Duration::hours(unreferenced_for);
+        worker
+            .state
+            .candidates
+            .get_mut(&(FileType::Sst, id))
+            .unwrap()
+            .first_zero_ref = Utc::now() - chrono::Duration::hours(unreferenced_for);
     }
 
     let summary = worker.round().await.unwrap();

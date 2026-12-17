@@ -50,6 +50,16 @@ pub struct RetainedSstObject {
     pub key: String,
 }
 
+/// Durable roots from one complete backup scan.
+#[derive(Default)]
+pub struct RetainedRoots {
+    /// SSTs can be copied to another bucket or object key.
+    pub ssts: HashSet<RetainedSstObject>,
+    /// Local segment data and metadata. Without a published Raft-log manifest
+    /// the first backup may still be uploading, so skip segment GC entirely.
+    pub segments: Option<HashSet<(FileType, u64)>>,
+}
+
 #[derive(Clone)]
 struct CachedManifest {
     etag: String,
@@ -78,7 +88,7 @@ pub struct RetainedRootCollector {
 }
 
 impl RetainedRootCollector {
-    /// Returns a complete set of retained SST object locations, or an error
+    /// Returns all retained SST and Raft-log segment references, or an error
     /// that must prevent deletion for this namespace.
     ///
     /// Lightweight backups (`backup/*.meta`) are not roots: their SST
@@ -90,7 +100,7 @@ impl RetainedRootCollector {
         dfs: &dyn Dfs,
         cluster_id: u64,
         concurrency: NonZeroUsize,
-    ) -> Result<HashSet<RetainedSstObject>> {
+    ) -> Result<RetainedRoots> {
         let namespace = (dfs.get_storage_name(), dfs.get_prefix(), cluster_id);
         if namespace.0.is_empty() || cluster_id == 0 {
             return Err(invalid(
@@ -99,7 +109,7 @@ impl RetainedRootCollector {
         }
         let cached = (self.namespace.as_ref() == Some(&namespace)).then_some(&self.manifests);
         let mut manifests = HashMap::new();
-        let mut roots = HashSet::new();
+        let mut roots = RetainedRoots::default();
         let prefix = "packed_backup/";
         let mut start_after = String::new();
         loop {
@@ -136,7 +146,7 @@ impl RetainedRootCollector {
                 .buffer_unordered(concurrency.get());
             while let Some(result) = reads.next().await {
                 let (key, manifest) = result?;
-                roots.extend(manifest.roots.iter().cloned());
+                roots.ssts.extend(manifest.roots.iter().cloned());
                 manifests.insert(key, manifest);
             }
             let Some(next) = next_start_after else { break };
@@ -152,13 +162,16 @@ impl RetainedRootCollector {
                         .map_err(|source| archive_read_error(format!("segment {id}"), source))
                 })
                 .try_buffer_unordered(concurrency.get());
-            let references = collect_backup_references(&raft_log_backups, segments).await?;
-            roots.extend(
-                references
-                    .into_iter()
-                    .filter(|(file_type, _)| *file_type == FileType::Sst)
-                    .map(|(_, id)| local_sst(dfs, id)),
-            );
+            let mut references = collect_backup_references(&raft_log_backups, segments).await?;
+            references.retain(|&(kind, id)| match kind {
+                FileType::Sst => {
+                    roots.ssts.insert(local_sst(dfs, id));
+                    false
+                }
+                FileType::RaftLogSegment | FileType::RaftLogSegmentMeta => true,
+                _ => false,
+            });
+            roots.segments = Some(references);
         }
 
         // A failed scan never publishes partial cache contents. Removed manifests

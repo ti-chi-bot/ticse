@@ -964,8 +964,8 @@ Design rationale:
 
 DFS GC lives in `cloud_worker::dfs_gc` and runs on a dedicated thread of the
 TiBR worker when `[dfs-gc] enabled` is set. It combines the Store roots from the existing `/kvengine/files` endpoint with
-retained packed-backup roots. Candidate history lives only in memory and advances only
-after a complete scan. In `move` mode an SST that stayed unreferenced for a multi-day
+retained packed and Raft-log backup roots. Candidate history lives only in memory and advances only
+after a complete scan. In `move` mode an SST or Raft-log segment object that stayed unreferenced for a multi-day
 grace period is moved to the `gc_deleted/` recycle path, where a bucket lifecycle rule
 deletes it; until then `cse-ctl dfs-gc-restore` can put it back. `dryrun` only records
 candidates and `delete` deletes them without a copy.

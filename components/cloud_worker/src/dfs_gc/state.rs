@@ -16,6 +16,10 @@ use std::collections::BTreeMap;
 
 use anyhow::{Result, ensure};
 use chrono::{DateTime, Utc};
+use kvengine::dfs::FileType;
+
+/// Canonical objects of different types can share a numeric ID.
+pub type FileId = (FileType, u64);
 
 /// Object identity from a complete DFS listing. A rewrite of the same key
 /// changes the modification time and starts a new grace period.
@@ -36,19 +40,18 @@ pub struct Candidate {
 /// in memory: a restarted process observes every object anew, which delays
 /// reclamation but never shortens a grace period.
 ///
-/// Candidates are keyed by SST file ID. Only canonical SST objects are
-/// candidates, and a canonical key follows from its file ID, so the history
-/// does not hold one key string per unreferenced object.
+/// Only canonical objects are candidates, so their type and ID suffice
+/// to reconstruct the key without retaining a string per object.
 #[derive(Debug, Default)]
 pub struct State {
     pub last_completed_at: Option<DateTime<Utc>>,
-    pub candidates: BTreeMap<u64, Candidate>,
+    pub candidates: BTreeMap<FileId, Candidate>,
 }
 
 impl State {
     /// Build history only after every root provider and inventory page
     /// succeeded. `absent` contains only old enough, unreferenced,
-    /// canonical SST objects. Missing objects and objects that regained a
+    /// canonical objects. Missing objects and objects that regained a
     /// reference lose their history.
     ///
     /// Roots are unobserved between complete rounds. When the previous
@@ -57,11 +60,11 @@ impl State {
     pub fn complete_round(
         &self,
         now: DateTime<Utc>,
-        absent: BTreeMap<u64, Object>,
+        absent: BTreeMap<FileId, Object>,
         round_interval: chrono::Duration,
         max_round_gap: chrono::Duration,
         grace: chrono::Duration,
-    ) -> Result<(Self, Vec<u64>)> {
+    ) -> Result<(Self, Vec<FileId>)> {
         let mut history = Some(&self.candidates);
         if let Some(last) = self.last_completed_at {
             ensure!(
@@ -113,8 +116,8 @@ mod tests {
     }
 
     /// The single listed object, last written at `modified`.
-    fn absent(modified: DateTime<Utc>) -> BTreeMap<u64, Object> {
-        BTreeMap::from([(1, Object { modified, size: 50 })])
+    fn absent(modified: DateTime<Utc>) -> BTreeMap<FileId, Object> {
+        BTreeMap::from([((FileType::Sst, 1), Object { modified, size: 50 })])
     }
 
     fn written() -> DateTime<Utc> {
@@ -126,8 +129,8 @@ mod tests {
     fn round(
         state: &State,
         at: DateTime<Utc>,
-        absent: BTreeMap<u64, Object>,
-    ) -> Result<(State, Vec<u64>)> {
+        absent: BTreeMap<FileId, Object>,
+    ) -> Result<(State, Vec<FileId>)> {
         state.complete_round(
             at,
             absent,

@@ -20,7 +20,7 @@ use kvengine::dfs::new_dfs_from_config;
 
 use crate::common::CommonConfig;
 
-/// Arguments for restoring the SSTs that DFS GC moved to the recycle path.
+/// Arguments for restoring the objects that DFS GC moved to the recycle path.
 ///
 /// Disable the lifecycle rule on the recycle path and stop DFS GC moves
 /// before running this command.
@@ -41,7 +41,7 @@ pub fn execute_dfsgc_restore(args: DfsGcRestoreArgs) {
     let restore = restore_recycled(dfs.as_ref(), args.concurrency);
     match dfs.get_runtime().block_on(restore) {
         Ok(summary) => println!(
-            "restored {} SSTs; skipped {} whose original key already holds an object",
+            "restored {} objects; skipped {} whose original key already holds an object",
             summary.restored, summary.skipped
         ),
         Err(err) => {
