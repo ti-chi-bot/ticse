@@ -1381,7 +1381,10 @@ impl<E: Engine, L: LockManager> Scheduler<E, L> {
                             "process cmd with snapshot";
                             "cid" => task.cid, "term" => ?term, "extra_op" => ?extra_op, "tracker" => ?task.tracker
                         );
-                        sched.process(snapshot, task).await;
+                        // Box this future. Inlined, it makes the spawned task about ten times
+                        // larger, and each wrapper on the way into the pool copies the task
+                        // on the calling RPC thread.
+                        Box::pin(sched.process(snapshot, task)).await;
                     }
                     Err(err) => {
                         SCHED_STAGE_COUNTER_VEC.get(tag).snapshot_err.inc();
