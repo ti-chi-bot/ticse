@@ -629,7 +629,7 @@ fn test_mode_names_in_config() {
 }
 
 #[test]
-fn test_enabled_config_requires_explicit_prefix_and_multi_day_grace() {
+fn test_enabled_config_requires_explicit_prefix() {
     let mut config: crate::Config =
         toml::from_str("[dfs]\nprefix = 'cluster'\n[dfs-gc]\nenabled = true\n").unwrap();
     assert_eq!(config.dfs_gc.mode, DfsGcMode::Dryrun);
@@ -640,9 +640,6 @@ fn test_enabled_config_requires_explicit_prefix_and_multi_day_grace() {
         config.dfs.prefix = prefix.into();
         config.validate().unwrap_err();
     }
-    config.dfs.prefix = "cluster".into();
-    config.dfs_gc.zero_ref_grace = ReadableDuration::hours(1);
-    config.validate().unwrap_err();
     // A disabled GC never runs, so its settings do not block worker startup.
     config.dfs_gc.enabled = false;
     config.dfs.prefix.clear();

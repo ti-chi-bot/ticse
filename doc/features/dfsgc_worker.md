@@ -145,7 +145,7 @@ the ready candidates for spot checks.
 ## Grace period and ownership
 
 DFS GC deliberately does not discover Cop, remote compaction, or background
-job workers, and does not impose new task deadlines. The default and minimum
+job workers, and does not impose new task deadlines. The default
 zero-reference grace is three days. This is an operational assumption: ordinary
 reads, delayed compaction results, restore/pack/copy/unpack work, and online
 snapshot branches or packs must finish within that period after their source
